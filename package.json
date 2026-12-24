@@ -1,0 +1,15 @@
+{
+  "name": "clearcap",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Clearcap — Spend controls, live x402 fraud protection, and agent-to-agent task escrow on Stellar.",
+  "workspaces": [
+    "apps/*"
+  ],
+  "scripts": {
+    "test:contract": "cargo test --manifest-path contracts/spend_vault/Cargo.toml",
+    "build:contract": "stellar contract build --manifest-path contracts/spend_vault/Cargo.toml",
+    "dev:server": "npm --workspace apps/server run dev",
+    "dev:web": "npm --workspace apps/web run dev"
+  }
+}

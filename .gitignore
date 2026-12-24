@@ -1,0 +1,8 @@
+node_modules/
+dist/
+target/
+test_snapshots/
+data/
+.env
+.env.local
+.clearcap-keys.json
