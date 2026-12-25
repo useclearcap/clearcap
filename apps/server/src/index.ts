@@ -1,0 +1,1067 @@
+import "dotenv/config";
+import cors from "cors";
+import express, { type Request, type Response } from "express";
+import {
+  CONTRACT_ID,
+  ContractCallError,
+  XLM_SAC_ADDRESS,
+  approveTaskEscrow,
+  createTaskEscrow,
+  depositTreasury,
+  disputeTaskEscrow,
+  executeCardSpend,
+  fundCoreAccounts,
+  getNativeXlmBalance,
+  getOnChainCard,
+  getOwnerPublicKey,
+  getTreasuryBalance,
+  getVendorById,
+  getVendorsPublic,
+  getWorkerPublic,
+  issueCard,
+  setCardFrozen,
+  submitTaskDeliverable,
+  verifySettledTransaction,
+  withdrawTreasury,
+} from "./stellar.js";
+import {
+  type StoredCard,
+  type StoredEscrow,
+  appendLedgerEntry,
+  loadState,
+  saveState,
+} from "./store.js";
+
+const PORT = Number(process.env.PORT ?? 4000);
+const HOST = "0.0.0.0";
+const CORS_ORIGIN = process.env.CORS_ORIGIN ?? "*";
+
+const app = express();
+
+app.use(
+  cors({
+    origin: CORS_ORIGIN === "*" ? true : CORS_ORIGIN,
+    exposedHeaders: ["PAYMENT-REQUIRED", "PAYMENT-RESPONSE"],
+  }),
+);
+app.use(express.json({ limit: "1mb" }));
+
+// -----------------------------------------------------------------------------
+// Helpers
+// -----------------------------------------------------------------------------
+
+function formatError(err: unknown): string {
+  if (err instanceof ContractCallError) {
+    return err.blockedReason ?? err.message;
+  }
+  if (err instanceof Error) {
+    return err.message;
+  }
+  return "Unexpected server error";
+}
+
+function roundXlm(val: number): number {
+  return Math.round(val * 10_000) / 10_000;
+}
+
+function buildVendorPayload(
+  vendorId: string,
+  vendorName: string,
+  amountXlm: number,
+  memo: string,
+  txHash: string,
+) {
+  const generatedAt = new Date().toISOString();
+
+  if (vendorId === "cloudcompute") {
+    return {
+      vendor: vendorName,
+      service: "GPU Inference Cluster — H100 Batch API",
+      jobId: `cc_job_${txHash.slice(0, 10)}`,
+      model: "clearcap-analyst-70b-v2",
+      tokensProcessed: 18_420,
+      latencyMs: 614,
+      amountPaidXlm: amountXlm,
+      memo,
+      generatedAt,
+      summary:
+        "Completed batch financial document extraction across 14 vendor filings with 99.4% schema confidence. Zero anomalous line items detected.",
+    };
+  }
+
+  if (vendorId === "marketdata") {
+    return {
+      vendor: vendorName,
+      service: "Institutional Treasury & FX Snapshot",
+      feedId: `md_snap_${txHash.slice(0, 10)}`,
+      amountPaidXlm: amountXlm,
+      memo,
+      generatedAt,
+      quotes: [
+        { pair: "EUR/USD", bid: "1.0842", ask: "1.0844", change24h: "+0.18%" },
+        { pair: "XLM/USD", bid: "0.3125", ask: "0.3128", change24h: "+2.40%" },
+        { pair: "US10Y", bid: "4.215%", ask: "4.218%", change24h: "-3 bps" },
+      ],
+      summary:
+        "Live multi-venue FX and sovereign rate feed unlocked with verified settlement receipt.",
+    };
+  }
+
+  return {
+    vendor: vendorName,
+    service: "Third-Party Data Feed",
+    requestId: `rv_req_${txHash.slice(0, 10)}`,
+    amountPaidXlm: amountXlm,
+    memo,
+    generatedAt,
+    summary: "External third-party dataset delivered after payment verification.",
+  };
+}
+
+function csvEscape(value: unknown): string {
+  const str = value === undefined || value === null ? "" : String(value);
+  if (/[",\n\r]/.test(str)) {
+    return `"${str.replace(/"/g, '""')}"`;
+  }
+  return str;
+}
+
+async function buildFullState() {
+  const state = loadState(CONTRACT_ID);
+  const ownerAddress = getOwnerPublicKey();
+  const vendors = getVendorsPublic();
+  const worker = getWorkerPublic();
+
+  let ownerWalletXlm = 0;
+  let treasuryBalanceXlm = 0;
+
+  if (state.initialized) {
+    const [walletBal, vaultBal] = await Promise.all([
+      getNativeXlmBalance(ownerAddress).catch(() => 0),
+      getTreasuryBalance().catch(() => 0),
+    ]);
+    ownerWalletXlm = walletBal;
+    treasuryBalanceXlm = vaultBal;
+
+    if (state.cards.length > 0) {
+      let dirty = false;
+      const synced = await Promise.all(
+        state.cards.map(async (card) => {
+          const live = await getOnChainCard(card.id);
+          if (!live) {
+            return card;
+          }
+          if (
+            card.spentTodayXlm !== live.spentTodayXlm ||
+            card.totalSpentXlm !== live.totalSpentXlm ||
+            card.frozen !== live.frozen ||
+            card.perTxLimitXlm !== live.perTxLimitXlm ||
+            card.dailyLimitXlm !== live.dailyLimitXlm ||
+            card.expiresAt !== live.expiresAt
+          ) {
+            dirty = true;
+            return {
+              ...card,
+              spentTodayXlm: live.spentTodayXlm,
+              totalSpentXlm: live.totalSpentXlm,
+              windowStart: live.windowStart,
+              frozen: live.frozen,
+              perTxLimitXlm: live.perTxLimitXlm,
+              dailyLimitXlm: live.dailyLimitXlm,
+              expiresAt: live.expiresAt,
+            };
+          }
+          return card;
+        }),
+      );
+      if (dirty) {
+        state.cards = synced;
+        saveState(state);
+      }
+    }
+  }
+
+  const activeCardsCount = state.cards.filter((c) => !c.frozen).length;
+  const totalSettledXlm = roundXlm(
+    state.ledger
+      .filter(
+        (e) => e.type === "settled_spend" || e.type === "escrow_released",
+      )
+      .reduce((acc, e) => acc + e.amountXlm, 0),
+  );
+  const blockedEntries = state.ledger.filter((e) => e.type === "blocked_fraud");
+  const fraudBlockedCount = blockedEntries.length;
+  const fraudSavedXlm = roundXlm(
+    blockedEntries.reduce((acc, e) => acc + e.amountXlm, 0),
+  );
+  const lockedEscrowXlm = roundXlm(
+    state.escrows
+      .filter((e) => e.status === "Funded" || e.status === "Submitted")
+      .reduce((acc, e) => acc + e.amountXlm, 0),
+  );
+
+  return {
+    initialized: state.initialized,
+    bootstrappedAt: state.bootstrappedAt ?? null,
+    contractId: CONTRACT_ID,
+    xlmSacAddress: XLM_SAC_ADDRESS,
+    ownerAddress,
+    ownerWalletXlm: roundXlm(ownerWalletXlm),
+    treasuryBalanceXlm: roundXlm(treasuryBalanceXlm),
+    vendors,
+    worker,
+    cards: state.cards,
+    escrows: state.escrows,
+    ledger: state.ledger,
+    kpis: {
+      treasuryBalanceXlm: roundXlm(treasuryBalanceXlm),
+      activeCardsCount,
+      totalCardsCount: state.cards.length,
+      totalSettledXlm,
+      fraudBlockedCount,
+      fraudSavedXlm,
+      lockedEscrowXlm,
+    },
+  };
+}
+
+// -----------------------------------------------------------------------------
+// Health & Root
+// -----------------------------------------------------------------------------
+
+app.get("/", (_req: Request, res: Response) => {
+  res.json({
+    service: "Clearcap Spend Control API",
+    status: "ok",
+    network: "stellar:testnet",
+    contractId: CONTRACT_ID,
+  });
+});
+
+app.get("/health", (_req: Request, res: Response) => {
+  res.json({
+    ok: true,
+    network: "stellar:testnet",
+    contractId: CONTRACT_ID,
+    timestamp: new Date().toISOString(),
+  });
+});
+
+// -----------------------------------------------------------------------------
+// Real HTTP 402 (x402) Vendor Paywall Endpoint
+// -----------------------------------------------------------------------------
+
+app.post("/api/vendors/:vendorId/service", async (req: Request, res: Response) => {
+  const vendor = getVendorById(String(req.params.vendorId));
+  if (!vendor) {
+    res.status(404).json({ error: "Unknown vendor" });
+    return;
+  }
+
+  const rawAmount = Number(req.body?.amountXlm);
+  const amountXlm =
+    Number.isFinite(rawAmount) && rawAmount > 0
+      ? roundXlm(rawAmount)
+      : vendor.defaultPriceXlm;
+  const memo =
+    typeof req.body?.memo === "string" && req.body.memo.trim()
+      ? req.body.memo.trim()
+      : `${vendor.name} API request`;
+
+  const paymentSigHeader = req.header("PAYMENT-SIGNATURE");
+
+  if (!paymentSigHeader) {
+    const challenge = {
+      x402Version: 2,
+      scheme: "exact",
+      network: "stellar:testnet",
+      asset: XLM_SAC_ADDRESS,
+      amountXlm,
+      payTo: vendor.publicKey,
+      vendorId: vendor.id,
+      vendorName: vendor.name,
+    };
+
+    const encodedChallenge = Buffer.from(
+      JSON.stringify(challenge),
+      "utf8",
+    ).toString("base64");
+
+    res.setHeader("PAYMENT-REQUIRED", encodedChallenge);
+    res.status(402).json({
+      error: "Payment Required",
+      paymentRequired: challenge,
+    });
+    return;
+  }
+
+  // Decode PAYMENT-SIGNATURE (base64 JSON or raw JSON)
+  let parsedSig: { txHash?: string; cardId?: number; receiptId?: number } = {};
+  try {
+    const trimmed = paymentSigHeader.trim();
+    const jsonStr = trimmed.startsWith("{")
+      ? trimmed
+      : Buffer.from(trimmed, "base64").toString("utf8");
+    parsedSig = JSON.parse(jsonStr) as {
+      txHash?: string;
+      cardId?: number;
+      receiptId?: number;
+    };
+  } catch {
+    res.status(402).json({ error: "Malformed PAYMENT-SIGNATURE header" });
+    return;
+  }
+
+  if (!parsedSig.txHash || typeof parsedSig.txHash !== "string") {
+    res.status(402).json({ error: "Missing txHash in PAYMENT-SIGNATURE" });
+    return;
+  }
+
+  const verification = await verifySettledTransaction(parsedSig.txHash);
+  if (!verification.verified) {
+    res.status(402).json({
+      error: "Stellar Testnet transaction is not settled",
+      txHash: parsedSig.txHash,
+    });
+    return;
+  }
+
+  const paymentResponse = {
+    settled: true,
+    network: "stellar:testnet",
+    txHash: parsedSig.txHash,
+    cardId: parsedSig.cardId ?? null,
+    receiptId: parsedSig.receiptId ?? null,
+    ledger: verification.ledger ?? null,
+    vendorId: vendor.id,
+    vendorName: vendor.name,
+  };
+
+  res.setHeader(
+    "PAYMENT-RESPONSE",
+    Buffer.from(JSON.stringify(paymentResponse), "utf8").toString("base64"),
+  );
+
+  res.status(200).json({
+    ok: true,
+    paymentResponse,
+    data: buildVendorPayload(
+      vendor.id,
+      vendor.name,
+      amountXlm,
+      memo,
+      parsedSig.txHash,
+    ),
+  });
+});
+
+// -----------------------------------------------------------------------------
+// Workspace State & 1-Click Bootstrap
+// -----------------------------------------------------------------------------
+
+app.get("/api/state", async (_req: Request, res: Response) => {
+  try {
+    const payload = await buildFullState();
+    res.json(payload);
+  } catch (err) {
+    res.status(500).json({ error: formatError(err) });
+  }
+});
+
+app.post("/api/workspace/bootstrap", async (req: Request, res: Response) => {
+  try {
+    const force = Boolean(req.body?.force);
+    const state = loadState(CONTRACT_ID);
+
+    if (state.initialized && state.cards.length > 0 && !force) {
+      const current = await buildFullState();
+      res.json({ ok: true, alreadyInitialized: true, state: current });
+      return;
+    }
+
+    // Step 1: Fund treasury owner, 3 vendors, and sub-agent worker via Friendbot
+    await fundCoreAccounts();
+
+    // Step 2: Deposit 25 XLM into the live Soroban spend_vault treasury
+    const initialDepositXlm = 25;
+    const depositRes = await depositTreasury(initialDepositXlm);
+
+    // Step 3: Issue 1 starter spend card with real allowlist (excludes Unverified Data Broker)
+    const starterAllowedVendors = ["cloudcompute", "marketdata"];
+    const cardRes = await issueCard({
+      label: "Operations AI Agent",
+      perTxLimitXlm: 1,
+      dailyLimitXlm: 3,
+      allowedVendorIds: starterAllowedVendors,
+      expiresInDays: 30,
+    });
+
+    const nowIso = new Date().toISOString();
+    const starterCard: StoredCard = {
+      id: cardRes.cardId,
+      label: "Operations AI Agent",
+      spenderPublicKey: cardRes.spenderPublicKey,
+      perTxLimitXlm: 1,
+      dailyLimitXlm: 3,
+      spentTodayXlm: 0,
+      totalSpentXlm: 0,
+      windowStart: Math.floor(Date.now() / 1000),
+      allowedVendorIds: starterAllowedVendors,
+      expiresAt: cardRes.expiresAt,
+      frozen: false,
+      issuedTxHash: cardRes.txHash,
+      createdAt: nowIso,
+    };
+
+    state.initialized = true;
+    state.bootstrappedAt = nowIso;
+    state.cards = [starterCard, ...state.cards.filter((c) => c.id !== starterCard.id)];
+    saveState(state);
+
+    appendLedgerEntry(state, {
+      type: "treasury_deposit",
+      status: "settled",
+      cardLabel: "Company Treasury",
+      vendorName: "Clearcap Treasury Vault",
+      amountXlm: initialDepositXlm,
+      memo: "Initial workspace treasury funding (25.00 XLM)",
+      txHash: depositRes.txHash,
+    });
+
+    const fullState = await buildFullState();
+    res.json({
+      ok: true,
+      bootstrapped: true,
+      depositTxHash: depositRes.txHash,
+      cardTxHash: cardRes.txHash,
+      starterCardId: cardRes.cardId,
+      state: fullState,
+    });
+  } catch (err) {
+    res.status(500).json({ error: formatError(err) });
+  }
+});
+
+// -----------------------------------------------------------------------------
+// Treasury Deposit & Withdraw
+// -----------------------------------------------------------------------------
+
+app.post("/api/treasury/deposit", async (req: Request, res: Response) => {
+  try {
+    const amountXlm = Number(req.body?.amountXlm);
+    if (!Number.isFinite(amountXlm) || amountXlm <= 0) {
+      res.status(400).json({ error: "Please enter a positive XLM deposit amount." });
+      return;
+    }
+
+    const result = await depositTreasury(amountXlm);
+    const state = loadState(CONTRACT_ID);
+    const entry = appendLedgerEntry(state, {
+      type: "treasury_deposit",
+      status: "settled",
+      cardLabel: "Company Treasury",
+      vendorName: "Clearcap Treasury Vault",
+      amountXlm: roundXlm(amountXlm),
+      memo: "Treasury vault deposit",
+      txHash: result.txHash,
+    });
+
+    const fullState = await buildFullState();
+    res.json({
+      ok: true,
+      txHash: result.txHash,
+      ledgerEntry: entry,
+      state: fullState,
+    });
+  } catch (err) {
+    res.status(400).json({ error: formatError(err) });
+  }
+});
+
+app.post("/api/treasury/withdraw", async (req: Request, res: Response) => {
+  try {
+    const amountXlm = Number(req.body?.amountXlm);
+    if (!Number.isFinite(amountXlm) || amountXlm <= 0) {
+      res.status(400).json({ error: "Please enter a positive XLM withdrawal amount." });
+      return;
+    }
+
+    const result = await withdrawTreasury(amountXlm);
+    const state = loadState(CONTRACT_ID);
+    const entry = appendLedgerEntry(state, {
+      type: "treasury_withdraw",
+      status: "settled",
+      cardLabel: "Company Treasury",
+      vendorName: "Company Owner Wallet",
+      amountXlm: roundXlm(amountXlm),
+      memo: "Treasury vault withdrawal",
+      txHash: result.txHash,
+    });
+
+    const fullState = await buildFullState();
+    res.json({
+      ok: true,
+      txHash: result.txHash,
+      ledgerEntry: entry,
+      state: fullState,
+    });
+  } catch (err) {
+    res.status(400).json({ error: formatError(err) });
+  }
+});
+
+// -----------------------------------------------------------------------------
+// Spend Cards: Issue, Freeze (Kill Switch), Live x402 Charge
+// -----------------------------------------------------------------------------
+
+app.post("/api/cards", async (req: Request, res: Response) => {
+  try {
+    const label = String(req.body?.label ?? "").trim();
+    const perTxLimitXlm = Number(req.body?.perTxLimitXlm);
+    const dailyLimitXlm = Number(req.body?.dailyLimitXlm);
+    const expiresInDays = Number(req.body?.expiresInDays ?? 30);
+    const allowedVendorIds: string[] = Array.isArray(req.body?.allowedVendorIds)
+      ? req.body.allowedVendorIds.map(String)
+      : [];
+
+    if (!label) {
+      res.status(400).json({ error: "Card name is required." });
+      return;
+    }
+    if (!Number.isFinite(perTxLimitXlm) || perTxLimitXlm <= 0) {
+      res.status(400).json({ error: "Per-transaction limit must be greater than zero." });
+      return;
+    }
+    if (!Number.isFinite(dailyLimitXlm) || dailyLimitXlm < perTxLimitXlm) {
+      res.status(400).json({
+        error: "Daily limit must be greater than or equal to the per-transaction limit.",
+      });
+      return;
+    }
+
+    const issued = await issueCard({
+      label,
+      perTxLimitXlm,
+      dailyLimitXlm,
+      allowedVendorIds,
+      expiresInDays,
+    });
+
+    const state = loadState(CONTRACT_ID);
+    const card: StoredCard = {
+      id: issued.cardId,
+      label,
+      spenderPublicKey: issued.spenderPublicKey,
+      perTxLimitXlm: roundXlm(perTxLimitXlm),
+      dailyLimitXlm: roundXlm(dailyLimitXlm),
+      spentTodayXlm: 0,
+      totalSpentXlm: 0,
+      windowStart: Math.floor(Date.now() / 1000),
+      allowedVendorIds,
+      expiresAt: issued.expiresAt,
+      frozen: false,
+      issuedTxHash: issued.txHash,
+      createdAt: new Date().toISOString(),
+    };
+
+    state.cards.unshift(card);
+    saveState(state);
+
+    const fullState = await buildFullState();
+    res.json({
+      ok: true,
+      card,
+      txHash: issued.txHash,
+      state: fullState,
+    });
+  } catch (err) {
+    res.status(400).json({ error: formatError(err) });
+  }
+});
+
+app.post("/api/cards/:id/freeze", async (req: Request, res: Response) => {
+  try {
+    const cardId = Number(req.params.id);
+    const frozen = Boolean(req.body?.frozen);
+    if (!Number.isInteger(cardId) || cardId <= 0) {
+      res.status(400).json({ error: "Invalid card ID." });
+      return;
+    }
+
+    const { txHash } = await setCardFrozen(cardId, frozen);
+    const state = loadState(CONTRACT_ID);
+    const card = state.cards.find((c) => c.id === cardId);
+    if (card) {
+      card.frozen = frozen;
+      saveState(state);
+    }
+
+    const fullState = await buildFullState();
+    res.json({
+      ok: true,
+      cardId,
+      frozen,
+      txHash,
+      state: fullState,
+    });
+  } catch (err) {
+    res.status(400).json({ error: formatError(err) });
+  }
+});
+
+app.post("/api/cards/:id/charge", async (req: Request, res: Response) => {
+  try {
+    const cardId = Number(req.params.id);
+    const vendorId = String(req.body?.vendorId ?? "").trim();
+    const rawAmount = Number(req.body?.amountXlm);
+    const vendor = getVendorById(vendorId);
+
+    if (!Number.isInteger(cardId) || cardId <= 0) {
+      res.status(400).json({ error: "Invalid card ID." });
+      return;
+    }
+    if (!vendor) {
+      res.status(400).json({ error: "Please choose a valid vendor." });
+      return;
+    }
+
+    const amountXlm =
+      Number.isFinite(rawAmount) && rawAmount > 0
+        ? roundXlm(rawAmount)
+        : vendor.defaultPriceXlm;
+    const memo =
+      typeof req.body?.memo === "string" && req.body.memo.trim()
+        ? req.body.memo.trim()
+        : `${vendor.name} charge`;
+
+    const state = loadState(CONTRACT_ID);
+    const card = state.cards.find((c) => c.id === cardId);
+    const cardLabel = card?.label ?? `Card #${cardId}`;
+
+    // Step 1: Call the live HTTP 402 vendor paywall without PAYMENT-SIGNATURE
+    const vendorUrl = `http://127.0.0.1:${PORT}/api/vendors/${encodeURIComponent(vendor.id)}/service`;
+    const challengeRes = await fetch(vendorUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ amountXlm, memo }),
+    });
+
+    if (challengeRes.status !== 402) {
+      res.status(502).json({
+        error: `Expected HTTP 402 payment challenge from vendor, got ${challengeRes.status}`,
+      });
+      return;
+    }
+
+    const paymentRequiredHeader = challengeRes.headers.get("PAYMENT-REQUIRED");
+    if (!paymentRequiredHeader) {
+      res.status(502).json({
+        error: "Vendor returned 402 without a PAYMENT-REQUIRED challenge header.",
+      });
+      return;
+    }
+
+    const x402Challenge = JSON.parse(
+      Buffer.from(paymentRequiredHeader, "base64").toString("utf8"),
+    ) as {
+      x402Version: number;
+      scheme: string;
+      network: string;
+      asset: string;
+      amountXlm: number;
+      payTo: string;
+      vendorId: string;
+      vendorName: string;
+    };
+
+    // Step 2: Enforce card policy & settle directly through Soroban spend_vault
+    const spendResult = await executeCardSpend(
+      cardId,
+      x402Challenge.payTo,
+      x402Challenge.amountXlm,
+      memo,
+    );
+
+    if (!spendResult.ok) {
+      const ledgerEntry = appendLedgerEntry(state, {
+        type: "blocked_fraud",
+        status: "blocked",
+        cardId,
+        cardLabel,
+        vendorId: vendor.id,
+        vendorName: vendor.name,
+        amountXlm: x402Challenge.amountXlm,
+        memo,
+        errorCode: spendResult.errorCode,
+        errorName: spendResult.errorName,
+        blockedReason: spendResult.blockedReason,
+      });
+
+      const fullState = await buildFullState();
+      res.status(200).json({
+        ok: false,
+        blocked: true,
+        reason: spendResult.blockedReason,
+        errorCode: spendResult.errorCode,
+        errorName: spendResult.errorName,
+        x402Challenge,
+        ledgerEntry,
+        state: fullState,
+      });
+      return;
+    }
+
+    // Step 3: Retry vendor endpoint with cryptographic PAYMENT-SIGNATURE proof
+    const paymentSig = Buffer.from(
+      JSON.stringify({
+        txHash: spendResult.txHash,
+        cardId,
+        receiptId: spendResult.receiptId,
+      }),
+      "utf8",
+    ).toString("base64");
+
+    const unlockedRes = await fetch(vendorUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "PAYMENT-SIGNATURE": paymentSig,
+      },
+      body: JSON.stringify({ amountXlm: x402Challenge.amountXlm, memo }),
+    });
+
+    const unlockedJson = (await unlockedRes.json()) as {
+      ok?: boolean;
+      paymentResponse?: Record<string, unknown>;
+      data?: Record<string, unknown>;
+      error?: string;
+    };
+
+    if (!unlockedRes.ok) {
+      res.status(502).json({
+        error: unlockedJson.error ?? "Vendor failed to unlock after settlement",
+        txHash: spendResult.txHash,
+      });
+      return;
+    }
+
+    const ledgerEntry = appendLedgerEntry(state, {
+      type: "settled_spend",
+      status: "settled",
+      cardId,
+      cardLabel,
+      vendorId: vendor.id,
+      vendorName: vendor.name,
+      amountXlm: x402Challenge.amountXlm,
+      memo,
+      txHash: spendResult.txHash,
+      receiptId: spendResult.receiptId,
+    });
+
+    const fullState = await buildFullState();
+    res.status(200).json({
+      ok: true,
+      blocked: false,
+      txHash: spendResult.txHash,
+      receiptId: spendResult.receiptId,
+      x402Challenge,
+      paymentResponse: unlockedJson.paymentResponse ?? null,
+      vendorPayload: unlockedJson.data ?? null,
+      ledgerEntry,
+      state: fullState,
+    });
+  } catch (err) {
+    res.status(500).json({ error: formatError(err) });
+  }
+});
+
+// -----------------------------------------------------------------------------
+// Hired Agent Task Escrow
+// -----------------------------------------------------------------------------
+
+app.post("/api/escrows", async (req: Request, res: Response) => {
+  try {
+    const cardId = Number(req.body?.cardId);
+    const amountXlm = Number(req.body?.amountXlm);
+    const taskDesc = String(req.body?.taskDesc ?? "").trim();
+
+    if (!Number.isInteger(cardId) || cardId <= 0) {
+      res.status(400).json({ error: "Please select a Spend Card." });
+      return;
+    }
+    if (!Number.isFinite(amountXlm) || amountXlm <= 0) {
+      res.status(400).json({ error: "Escrow amount must be greater than zero." });
+      return;
+    }
+    if (!taskDesc) {
+      res.status(400).json({ error: "Task description is required." });
+      return;
+    }
+
+    const state = loadState(CONTRACT_ID);
+    const card = state.cards.find((c) => c.id === cardId);
+    const cardLabel = card?.label ?? `Card #${cardId}`;
+    const worker = getWorkerPublic();
+
+    const result = await createTaskEscrow(cardId, roundXlm(amountXlm), taskDesc);
+
+    if (!result.ok) {
+      const ledgerEntry = appendLedgerEntry(state, {
+        type: "blocked_fraud",
+        status: "blocked",
+        cardId,
+        cardLabel,
+        vendorName: worker.name,
+        amountXlm: roundXlm(amountXlm),
+        memo: `Escrow request blocked: ${taskDesc}`,
+        errorCode: result.errorCode,
+        errorName: result.errorName,
+        blockedReason: result.blockedReason,
+      });
+
+      const fullState = await buildFullState();
+      res.status(200).json({
+        ok: false,
+        blocked: true,
+        reason: result.blockedReason,
+        errorCode: result.errorCode,
+        errorName: result.errorName,
+        ledgerEntry,
+        state: fullState,
+      });
+      return;
+    }
+
+    const escrow: StoredEscrow = {
+      id: result.escrowId,
+      cardId,
+      cardLabel,
+      workerName: worker.name,
+      workerPublicKey: worker.publicKey,
+      amountXlm: roundXlm(amountXlm),
+      taskDesc,
+      deliverable: "",
+      status: "Funded",
+      createdAt: new Date().toISOString(),
+      fundedTxHash: result.txHash,
+    };
+
+    state.escrows.unshift(escrow);
+    saveState(state);
+
+    const ledgerEntry = appendLedgerEntry(state, {
+      type: "escrow_funded",
+      status: "locked",
+      cardId,
+      cardLabel,
+      vendorName: worker.name,
+      amountXlm: escrow.amountXlm,
+      memo: `Escrow funded: ${taskDesc}`,
+      txHash: result.txHash,
+      escrowId: escrow.id,
+    });
+
+    const fullState = await buildFullState();
+    res.json({
+      ok: true,
+      blocked: false,
+      escrow,
+      txHash: result.txHash,
+      ledgerEntry,
+      state: fullState,
+    });
+  } catch (err) {
+    res.status(400).json({ error: formatError(err) });
+  }
+});
+
+app.post("/api/escrows/:id/deliver", async (req: Request, res: Response) => {
+  try {
+    const escrowId = Number(req.params.id);
+    if (!Number.isInteger(escrowId) || escrowId <= 0) {
+      res.status(400).json({ error: "Invalid escrow ID." });
+      return;
+    }
+
+    const state = loadState(CONTRACT_ID);
+    const escrow = state.escrows.find((e) => e.id === escrowId);
+    if (!escrow) {
+      res.status(404).json({ error: "Escrow not found." });
+      return;
+    }
+
+    const deliverable =
+      typeof req.body?.deliverable === "string" && req.body.deliverable.trim()
+        ? req.body.deliverable.trim()
+        : `Deliverable completed for "${escrow.taskDesc}" — verified analysis summary & structured data report attached.`;
+
+    const { txHash } = await submitTaskDeliverable(escrowId, deliverable);
+
+    escrow.deliverable = deliverable;
+    escrow.status = "Submitted";
+    escrow.deliverTxHash = txHash;
+    saveState(state);
+
+    const fullState = await buildFullState();
+    res.json({
+      ok: true,
+      escrow,
+      txHash,
+      state: fullState,
+    });
+  } catch (err) {
+    res.status(400).json({ error: formatError(err) });
+  }
+});
+
+app.post("/api/escrows/:id/approve", async (req: Request, res: Response) => {
+  try {
+    const escrowId = Number(req.params.id);
+    if (!Number.isInteger(escrowId) || escrowId <= 0) {
+      res.status(400).json({ error: "Invalid escrow ID." });
+      return;
+    }
+
+    const state = loadState(CONTRACT_ID);
+    const escrow = state.escrows.find((e) => e.id === escrowId);
+    if (!escrow) {
+      res.status(404).json({ error: "Escrow not found." });
+      return;
+    }
+
+    const { txHash, receiptId } = await approveTaskEscrow(escrowId);
+
+    escrow.status = "Released";
+    escrow.settledTxHash = txHash;
+    escrow.receiptId = receiptId;
+    saveState(state);
+
+    const ledgerEntry = appendLedgerEntry(state, {
+      type: "escrow_released",
+      status: "settled",
+      cardId: escrow.cardId,
+      cardLabel: escrow.cardLabel,
+      vendorName: escrow.workerName,
+      amountXlm: escrow.amountXlm,
+      memo: `Escrow approved & paid: ${escrow.taskDesc}`,
+      txHash,
+      receiptId,
+      escrowId: escrow.id,
+    });
+
+    const fullState = await buildFullState();
+    res.json({
+      ok: true,
+      escrow,
+      txHash,
+      receiptId,
+      ledgerEntry,
+      state: fullState,
+    });
+  } catch (err) {
+    res.status(400).json({ error: formatError(err) });
+  }
+});
+
+app.post("/api/escrows/:id/dispute", async (req: Request, res: Response) => {
+  try {
+    const escrowId = Number(req.params.id);
+    if (!Number.isInteger(escrowId) || escrowId <= 0) {
+      res.status(400).json({ error: "Invalid escrow ID." });
+      return;
+    }
+
+    const state = loadState(CONTRACT_ID);
+    const escrow = state.escrows.find((e) => e.id === escrowId);
+    if (!escrow) {
+      res.status(404).json({ error: "Escrow not found." });
+      return;
+    }
+
+    const { txHash } = await disputeTaskEscrow(escrowId);
+
+    escrow.status = "Refunded";
+    escrow.settledTxHash = txHash;
+    saveState(state);
+
+    const ledgerEntry = appendLedgerEntry(state, {
+      type: "escrow_clawback",
+      status: "refunded",
+      cardId: escrow.cardId,
+      cardLabel: escrow.cardLabel,
+      vendorName: escrow.workerName,
+      amountXlm: escrow.amountXlm,
+      memo: `Dispute clawback returned to treasury: ${escrow.taskDesc}`,
+      txHash,
+      escrowId: escrow.id,
+    });
+
+    const fullState = await buildFullState();
+    res.json({
+      ok: true,
+      escrow,
+      txHash,
+      ledgerEntry,
+      state: fullState,
+    });
+  } catch (err) {
+    res.status(400).json({ error: formatError(err) });
+  }
+});
+
+// -----------------------------------------------------------------------------
+// Accounting CSV Export
+// -----------------------------------------------------------------------------
+
+app.get("/api/ledger/export.csv", (_req: Request, res: Response) => {
+  const state = loadState(CONTRACT_ID);
+  const headers = [
+    "Timestamp",
+    "Event Type",
+    "Status",
+    "Spend Card",
+    "Vendor / Counterparty",
+    "Amount (XLM)",
+    "Memo / Policy Reason",
+    "Policy Rule",
+    "Receipt ID",
+    "Transaction Hash",
+    "Stellar Expert URL",
+  ];
+
+  const rows = state.ledger.map((entry) => [
+    entry.timestamp,
+    entry.type,
+    entry.status,
+    entry.cardLabel,
+    entry.vendorName,
+    entry.amountXlm.toFixed(2),
+    entry.blockedReason
+      ? `${entry.memo} — BLOCKED: ${entry.blockedReason}`
+      : entry.memo,
+    entry.errorName ?? "",
+    entry.receiptId ?? "",
+    entry.txHash ?? "",
+    entry.txHash
+      ? `https://stellar.expert/explorer/testnet/tx/${entry.txHash}`
+      : "",
+  ]);
+
+  const csvLines = [
+    headers.map(csvEscape).join(","),
+    ...rows.map((row) => row.map(csvEscape).join(",")),
+  ];
+
+  res.setHeader("Content-Type", "text/csv; charset=utf-8");
+  res.setHeader(
+    "Content-Disposition",
+    'attachment; filename="clearcap-audit-ledger.csv"',
+  );
+  res.send(`${csvLines.join("\r\n")}\r\n`);
+});
+
+app.listen(PORT, HOST, () => {
+  console.log(
+    `[clearcap/server] Listening on http://${HOST}:${PORT} | Stellar Testnet contract ${CONTRACT_ID}`,
+  );
+});

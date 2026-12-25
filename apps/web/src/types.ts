@@ -1,0 +1,151 @@
+export type VendorId = "cloudcompute" | "marketdata" | "roguevendor";
+
+export interface VendorPublic {
+  id: VendorId;
+  name: string;
+  category: string;
+  defaultPriceXlm: number;
+  verified: boolean;
+  description: string;
+  publicKey: string;
+}
+
+export interface WorkerPublic {
+  id: string;
+  name: string;
+  role: string;
+  publicKey: string;
+}
+
+export interface SpendCard {
+  id: number;
+  label: string;
+  spenderPublicKey: string;
+  perTxLimitXlm: number;
+  dailyLimitXlm: number;
+  spentTodayXlm: number;
+  totalSpentXlm: number;
+  windowStart: number;
+  allowedVendorIds: string[];
+  expiresAt: number;
+  frozen: boolean;
+  issuedTxHash: string;
+  createdAt: string;
+}
+
+export type EscrowStatus =
+  | "Funded"
+  | "Submitted"
+  | "Released"
+  | "Disputed"
+  | "Refunded";
+
+export interface TaskEscrow {
+  id: number;
+  cardId: number;
+  cardLabel: string;
+  workerName: string;
+  workerPublicKey: string;
+  amountXlm: number;
+  taskDesc: string;
+  deliverable: string;
+  status: EscrowStatus;
+  createdAt: string;
+  fundedTxHash: string;
+  deliverTxHash?: string;
+  settledTxHash?: string;
+  receiptId?: number;
+}
+
+export type LedgerEntryType =
+  | "settled_spend"
+  | "blocked_fraud"
+  | "escrow_funded"
+  | "escrow_released"
+  | "escrow_clawback"
+  | "treasury_deposit"
+  | "treasury_withdraw";
+
+export type LedgerStatus = "settled" | "blocked" | "locked" | "refunded";
+
+export interface LedgerEntry {
+  id: string;
+  type: LedgerEntryType;
+  status: LedgerStatus;
+  timestamp: string;
+  cardId?: number;
+  cardLabel: string;
+  vendorId?: string;
+  vendorName: string;
+  amountXlm: number;
+  memo: string;
+  txHash?: string;
+  receiptId?: number;
+  escrowId?: number;
+  errorCode?: number;
+  errorName?: string;
+  blockedReason?: string;
+}
+
+export interface KpiSummary {
+  treasuryBalanceXlm: number;
+  activeCardsCount: number;
+  totalCardsCount: number;
+  totalSettledXlm: number;
+  fraudBlockedCount: number;
+  fraudSavedXlm: number;
+  lockedEscrowXlm: number;
+}
+
+export interface WorkspaceStateResponse {
+  initialized: boolean;
+  bootstrappedAt: string | null;
+  contractId: string;
+  xlmSacAddress: string;
+  ownerAddress: string;
+  ownerWalletXlm: number;
+  treasuryBalanceXlm: number;
+  vendors: VendorPublic[];
+  worker: WorkerPublic;
+  cards: SpendCard[];
+  escrows: TaskEscrow[];
+  ledger: LedgerEntry[];
+  kpis: KpiSummary;
+}
+
+export interface X402Challenge {
+  x402Version: number;
+  scheme: string;
+  network: string;
+  asset: string;
+  amountXlm: number;
+  payTo: string;
+  vendorId: string;
+  vendorName: string;
+}
+
+export interface ChargeResponse {
+  ok: boolean;
+  blocked: boolean;
+  reason?: string;
+  errorCode?: number;
+  errorName?: string;
+  txHash?: string;
+  receiptId?: number;
+  x402Challenge?: X402Challenge;
+  paymentResponse?: Record<string, unknown> | null;
+  vendorPayload?: Record<string, unknown> | null;
+  ledgerEntry?: LedgerEntry;
+  state: WorkspaceStateResponse;
+}
+
+export interface EscrowCreateResponse {
+  ok: boolean;
+  blocked: boolean;
+  reason?: string;
+  errorCode?: number;
+  errorName?: string;
+  escrow?: TaskEscrow;
+  txHash?: string;
+  state: WorkspaceStateResponse;
+}

@@ -7,9 +7,12 @@
     "apps/*"
   ],
   "scripts": {
-    "test:contract": "cargo test --manifest-path contracts/spend_vault/Cargo.toml",
-    "build:contract": "stellar contract build --manifest-path contracts/spend_vault/Cargo.toml",
+    "build": "npm run build:server && npm run build:web",
+    "build:server": "npm --workspace apps/server run build",
+    "build:web": "npm --workspace apps/web run build",
     "dev:server": "npm --workspace apps/server run dev",
-    "dev:web": "npm --workspace apps/web run dev"
+    "dev:web": "npm --workspace apps/web run dev",
+    "test:contract": "cargo test --manifest-path contracts/spend_vault/Cargo.toml",
+    "build:contract": "stellar contract build --manifest-path contracts/spend_vault/Cargo.toml"
   }
 }
