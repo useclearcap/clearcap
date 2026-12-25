@@ -5,6 +5,7 @@ import {
   FileSpreadsheet,
   Loader2,
   RefreshCw,
+  RotateCcw,
   Scale,
   ShieldCheck,
   X,
@@ -12,6 +13,7 @@ import {
 import {
   bootstrapWorkspace,
   fetchState,
+  resetWorkspace,
   stellarExpertContractUrl,
 } from "./api";
 import { CardsTreasuryTab } from "./components/CardsTreasuryTab";
@@ -33,6 +35,8 @@ export function App() {
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [bootstrapping, setBootstrapping] = useState(false);
+  const [showResetModal, setShowResetModal] = useState(false);
+  const [resetting, setResetting] = useState(false);
   const [activeTab, setActiveTab] = useState<TabId>("cards");
   const [toast, setToast] = useState<ToastState | null>(null);
 
@@ -93,6 +97,27 @@ export function App() {
     }
   }
 
+  async function handleResetSandbox() {
+    setResetting(true);
+    try {
+      const res = await resetWorkspace();
+      setState(res.state);
+      setShowResetModal(false);
+      setActiveTab("cards");
+      notify(
+        "success",
+        "Sandbox reset. Launch a fresh funded Testnet workspace whenever you are ready.",
+      );
+    } catch (err) {
+      notify(
+        "error",
+        err instanceof Error ? err.message : "Failed to reset workspace.",
+      );
+    } finally {
+      setResetting(false);
+    }
+  }
+
   if (loading && !state) {
     return (
       <div className="welcome-wrap">
@@ -141,7 +166,65 @@ export function App() {
           bootstrapping={bootstrapping}
           onBootstrap={handleBootstrap}
         />
-        {toast && (
+        {showResetModal && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="reset-sandbox-modal-title"
+        >
+          <div className="modal-card" style={{ maxWidth: 440 }}>
+            <div className="modal-header">
+              <h2 id="reset-sandbox-modal-title" className="modal-title">
+                Reset Testnet Sandbox?
+              </h2>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => !resetting && setShowResetModal(false)}
+                aria-label="Close modal"
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <p style={{ margin: 0, fontSize: 14, color: "#6E6A63" }}>
+                This clears local workspace history and generates a fresh set of
+                Stellar Testnet accounts so you can run a clean demo from
+                scratch. Previously settled transactions remain permanently
+                verifiable on Stellar Expert.
+              </p>
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={resetting}
+                onClick={() => setShowResetModal(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-crimson"
+                disabled={resetting}
+                onClick={() => void handleResetSandbox()}
+              >
+                {resetting ? (
+                  <>
+                    <Loader2 size={14} className="spin" />
+                    <span>Resetting...</span>
+                  </>
+                ) : (
+                  <span>Confirm Reset</span>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {toast && (
           <div className={`toast ${toast.kind}`} role="status">
             <span>{toast.message}</span>
             <button
@@ -244,6 +327,20 @@ export function App() {
             </span>
             <ExternalLink size={12} />
           </a>
+
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => setShowResetModal(true)}
+            style={{
+              width: "100%",
+              color: "#6E6A63",
+              fontSize: 12,
+            }}
+          >
+            <RotateCcw size={12} />
+            <span>Reset Sandbox</span>
+          </button>
         </div>
       </aside>
 
@@ -271,6 +368,64 @@ export function App() {
         )}
         {activeTab === "ledger" && <ReceiptsLedgerTab state={state} />}
       </main>
+
+      {showResetModal && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="reset-sandbox-modal-title"
+        >
+          <div className="modal-card" style={{ maxWidth: 440 }}>
+            <div className="modal-header">
+              <h2 id="reset-sandbox-modal-title" className="modal-title">
+                Reset Testnet Sandbox?
+              </h2>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => !resetting && setShowResetModal(false)}
+                aria-label="Close modal"
+              >
+                <X size={15} />
+              </button>
+            </div>
+            <div className="modal-body">
+              <p style={{ margin: 0, fontSize: 14, color: "#6E6A63" }}>
+                This clears local workspace history and generates a fresh set of
+                Stellar Testnet accounts so you can run a clean demo from
+                scratch. Previously settled transactions remain permanently
+                verifiable on Stellar Expert.
+              </p>
+            </div>
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                disabled={resetting}
+                onClick={() => setShowResetModal(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="btn btn-crimson"
+                disabled={resetting}
+                onClick={() => void handleResetSandbox()}
+              >
+                {resetting ? (
+                  <>
+                    <Loader2 size={14} className="spin" />
+                    <span>Resetting...</span>
+                  </>
+                ) : (
+                  <span>Confirm Reset</span>
+                )}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {toast && (
         <div className={`toast ${toast.kind}`} role="status">

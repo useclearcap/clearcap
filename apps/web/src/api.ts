@@ -43,6 +43,17 @@ export function bootstrapWorkspace(): Promise<{
   });
 }
 
+export function resetWorkspace(): Promise<{
+  ok: boolean;
+  reset: boolean;
+  state: WorkspaceStateResponse;
+}> {
+  return requestJson("/api/workspace/reset", {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
 export function depositTreasury(amountXlm: number): Promise<{
   ok: boolean;
   txHash: string;
@@ -93,6 +104,25 @@ export function toggleCardFreeze(
   return requestJson(`/api/cards/${cardId}/freeze`, {
     method: "POST",
     body: JSON.stringify({ frozen }),
+  });
+}
+
+export function updateCardPolicy(
+  cardId: number,
+  input: {
+    perTxLimitXlm: number;
+    dailyLimitXlm: number;
+    allowedVendorIds: string[];
+    expiresInDays?: number;
+  },
+): Promise<{
+  ok: boolean;
+  txHash: string;
+  state: WorkspaceStateResponse;
+}> {
+  return requestJson(`/api/cards/${cardId}/policy`, {
+    method: "PUT",
+    body: JSON.stringify(input),
   });
 }
 

@@ -6,7 +6,14 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
-export const STATE_FILE_PATH = path.join(REPO_ROOT, "data", "clearcap-state.json");
+export const DATA_DIR = path.join(REPO_ROOT, "data");
+export const STATE_FILE_PATH = path.join(DATA_DIR, "clearcap-state.json");
+
+export function ensureDataDir(): void {
+  if (!fs.existsSync(DATA_DIR)) {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+  }
+}
 
 export type EscrowStatusName =
   | "Funded"
@@ -149,6 +156,20 @@ export function loadState(contractId: string): WorkspaceState {
 
 export function saveState(state: WorkspaceState): void {
   atomicWriteJson(STATE_FILE_PATH, state);
+}
+
+export function resetState(contractId: string): WorkspaceState {
+  ensureDataDir();
+  try {
+    if (fs.existsSync(STATE_FILE_PATH)) {
+      fs.unlinkSync(STATE_FILE_PATH);
+    }
+  } catch {
+    // Fallback to overwriting with fresh state
+  }
+  const fresh = createDefaultState(contractId);
+  saveState(fresh);
+  return fresh;
 }
 
 export function appendLedgerEntry(

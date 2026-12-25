@@ -19,8 +19,10 @@ import {
   getVendorsPublic,
   getWorkerPublic,
   issueCard,
+  resetKeys,
   setCardFrozen,
   submitTaskDeliverable,
+  updateCardPolicy,
   verifySettledTransaction,
   withdrawTreasury,
 } from "./stellar.js";
@@ -28,9 +30,14 @@ import {
   type StoredCard,
   type StoredEscrow,
   appendLedgerEntry,
+  ensureDataDir,
   loadState,
+  resetState,
   saveState,
 } from "./store.js";
+
+// Ensure ephemeral cloud containers start with a valid data directory
+ensureDataDir();
 
 const PORT = Number(process.env.PORT ?? 4000);
 const HOST = "0.0.0.0";
@@ -442,6 +449,21 @@ app.post("/api/workspace/bootstrap", async (req: Request, res: Response) => {
   }
 });
 
+app.post("/api/workspace/reset", async (_req: Request, res: Response) => {
+  try {
+    resetKeys();
+    resetState(CONTRACT_ID);
+    const fullState = await buildFullState();
+    res.json({
+      ok: true,
+      reset: true,
+      state: fullState,
+    });
+  } catch (err) {
+    res.status(500).json({ error: formatError(err) });
+  }
+});
+
 // -----------------------------------------------------------------------------
 // Treasury Deposit & Withdraw
 // -----------------------------------------------------------------------------
@@ -601,6 +623,81 @@ app.post("/api/cards/:id/freeze", async (req: Request, res: Response) => {
       ok: true,
       cardId,
       frozen,
+      txHash,
+      state: fullState,
+    });
+  } catch (err) {
+    res.status(400).json({ error: formatError(err) });
+  }
+});
+
+app.put("/api/cards/:id/policy", async (req: Request, res: Response) => {
+  try {
+    const cardId = Number(req.params.id);
+    const perTxLimitXlm = Number(req.body?.perTxLimitXlm);
+    const dailyLimitXlm = Number(req.body?.dailyLimitXlm);
+    const allowedVendorIds: string[] = Array.isArray(req.body?.allowedVendorIds)
+      ? req.body.allowedVendorIds.map(String)
+      : [];
+    const rawExpiresInDays = req.body?.expiresInDays;
+
+    if (!Number.isInteger(cardId) || cardId <= 0) {
+      res.status(400).json({ error: "Invalid card ID." });
+      return;
+    }
+    if (!Number.isFinite(perTxLimitXlm) || perTxLimitXlm <= 0) {
+      res
+        .status(400)
+        .json({ error: "Per-transaction limit must be greater than zero." });
+      return;
+    }
+    if (!Number.isFinite(dailyLimitXlm) || dailyLimitXlm < perTxLimitXlm) {
+      res.status(400).json({
+        error:
+          "Daily limit must be greater than or equal to the per-transaction limit.",
+      });
+      return;
+    }
+
+    const state = loadState(CONTRACT_ID);
+    const card = state.cards.find((c) => c.id === cardId);
+    if (!card) {
+      res.status(404).json({ error: `Spend Card #${cardId} not found.` });
+      return;
+    }
+
+    let nextExpiresAt = card.expiresAt;
+    if (
+      rawExpiresInDays !== undefined &&
+      rawExpiresInDays !== null &&
+      rawExpiresInDays !== ""
+    ) {
+      const days = Number(rawExpiresInDays);
+      if (Number.isFinite(days) && days > 0) {
+        nextExpiresAt =
+          Math.floor(Date.now() / 1000) +
+          Math.min(3650, Math.round(days)) * 86_400;
+      }
+    }
+
+    const { txHash, expiresAt } = await updateCardPolicy({
+      cardId,
+      perTxLimitXlm,
+      dailyLimitXlm,
+      allowedVendorIds,
+      expiresAt: nextExpiresAt,
+    });
+
+    card.perTxLimitXlm = roundXlm(perTxLimitXlm);
+    card.dailyLimitXlm = roundXlm(dailyLimitXlm);
+    card.allowedVendorIds = allowedVendorIds;
+    card.expiresAt = expiresAt;
+    saveState(state);
+
+    const fullState = await buildFullState();
+    res.json({
+      ok: true,
+      card,
       txHash,
       state: fullState,
     });

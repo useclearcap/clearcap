@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: clearcap-api
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run build:server
+    startCommand: npm run start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: STELLAR_NETWORK
+        value: TESTNET
+      - key: STELLAR_RPC_URL
+        value: https://soroban-testnet.stellar.org
+      - key: STELLAR_HORIZON_URL
+        value: https://horizon-testnet.stellar.org
+      - key: CONTRACT_ID
+        value: CA3BAGXH7YPQPHDT4LO2WFV3TA4A55RCH4YQQ3TG45EWZVNCH2E2745A
+      - key: XLM_SAC
+        value: CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
+      - key: CORS_ORIGIN
+        value: "*"

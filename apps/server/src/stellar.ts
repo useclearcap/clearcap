@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import dotenv from "dotenv";
 import {
   Account,
   Address,
@@ -16,21 +17,32 @@ import {
 } from "@stellar/stellar-sdk";
 import { REPO_ROOT, atomicWriteJson } from "./store.js";
 
+// Load repo-root .env first (works regardless of cwd), then local fallback
+dotenv.config({ path: path.join(REPO_ROOT, ".env") });
+dotenv.config();
+
 export const CONTRACT_ID =
+  process.env.CONTRACT_ID ||
   process.env.CLEARCAP_CONTRACT_ID ||
   "CA3BAGXH7YPQPHDT4LO2WFV3TA4A55RCH4YQQ3TG45EWZVNCH2E2745A";
 
 export const SOROBAN_RPC_URL =
-  process.env.SOROBAN_RPC_URL || "https://soroban-testnet.stellar.org";
+  process.env.STELLAR_RPC_URL ||
+  process.env.SOROBAN_RPC_URL ||
+  "https://soroban-testnet.stellar.org";
 
 export const HORIZON_URL =
-  process.env.HORIZON_URL || "https://horizon-testnet.stellar.org";
+  process.env.STELLAR_HORIZON_URL ||
+  process.env.HORIZON_URL ||
+  "https://horizon-testnet.stellar.org";
 
 export const FRIENDBOT_URL =
   process.env.FRIENDBOT_URL || "https://friendbot.stellar.org";
 
 export const XLM_SAC_ADDRESS =
-  process.env.XLM_SAC_ADDRESS || Asset.native().contractId(Networks.TESTNET);
+  process.env.XLM_SAC ||
+  process.env.XLM_SAC_ADDRESS ||
+  Asset.native().contractId(Networks.TESTNET);
 
 export const STROOPS_PER_XLM = 10_000_000;
 const KEYS_FILE_PATH = path.join(REPO_ROOT, ".clearcap-keys.json");
@@ -235,6 +247,17 @@ function loadOrCreateKeys(): PersistedKeys {
 function saveKeys(keys: PersistedKeys): void {
   cachedKeys = keys;
   atomicWriteJson(KEYS_FILE_PATH, keys);
+}
+
+export function resetKeys(): void {
+  cachedKeys = null;
+  try {
+    if (fs.existsSync(KEYS_FILE_PATH)) {
+      fs.unlinkSync(KEYS_FILE_PATH);
+    }
+  } catch {
+    // Ignore cleanup errors on ephemeral filesystems
+  }
 }
 
 export function getOwnerPublicKey(): string {
@@ -640,6 +663,51 @@ export async function setCardFrozen(
   );
 
   return { txHash };
+}
+
+export interface UpdateCardPolicyInput {
+  cardId: number;
+  perTxLimitXlm: number;
+  dailyLimitXlm: number;
+  allowedVendorIds: string[];
+  expiresAt: number;
+}
+
+export async function updateCardPolicy(
+  input: UpdateCardPolicyInput,
+): Promise<{ txHash: string; expiresAt: number }> {
+  const keys = loadOrCreateKeys();
+  const ownerKp = Keypair.fromSecret(keys.treasuryOwner.secret);
+
+  const perTxStroops = xlmToStroops(input.perTxLimitXlm);
+  const dailyStroops = xlmToStroops(input.dailyLimitXlm);
+  const expiresAt = Math.max(
+    Math.floor(Date.now() / 1000) + 3600,
+    Math.round(input.expiresAt),
+  );
+
+  const allowedAddresses: xdr.ScVal[] = [];
+  for (const vid of input.allowedVendorIds) {
+    const vendor = getVendorById(vid);
+    if (vendor) {
+      allowedAddresses.push(new Address(vendor.publicKey).toScVal());
+    }
+  }
+
+  const { txHash } = await invokeContractWrite<void>(
+    ownerKp,
+    "update_card_policy",
+    [
+      new Address(ownerKp.publicKey()).toScVal(),
+      nativeToScVal(BigInt(input.cardId), { type: "u64" }),
+      nativeToScVal(perTxStroops, { type: "i128" }),
+      nativeToScVal(dailyStroops, { type: "i128" }),
+      xdr.ScVal.scvVec(allowedAddresses),
+      nativeToScVal(BigInt(expiresAt), { type: "u64" }),
+    ],
+  );
+
+  return { txHash, expiresAt };
 }
 
 export interface OnChainCardState {
