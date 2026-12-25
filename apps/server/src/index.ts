@@ -15,6 +15,7 @@ import {
   getOnChainCard,
   getOwnerPublicKey,
   getTreasuryBalance,
+  getVendorByAddress,
   getVendorById,
   getVendorsPublic,
   getWorkerPublic,
@@ -29,8 +30,10 @@ import {
 import {
   type StoredCard,
   type StoredEscrow,
+  type VerificationTrace,
   appendLedgerEntry,
   ensureDataDir,
+  generateCardApiKey,
   loadState,
   resetState,
   saveState,
@@ -407,6 +410,7 @@ app.post("/api/workspace/bootstrap", async (req: Request, res: Response) => {
     const starterCard: StoredCard = {
       id: cardRes.cardId,
       label: "Operations AI Agent",
+      apiKey: generateCardApiKey(),
       spenderPublicKey: cardRes.spenderPublicKey,
       perTxLimitXlm: 1,
       dailyLimitXlm: 3,
@@ -573,6 +577,7 @@ app.post("/api/cards", async (req: Request, res: Response) => {
     const card: StoredCard = {
       id: issued.cardId,
       label,
+      apiKey: generateCardApiKey(),
       spenderPublicKey: issued.spenderPublicKey,
       perTxLimitXlm: roundXlm(perTxLimitXlm),
       dailyLimitXlm: roundXlm(dailyLimitXlm),
@@ -780,6 +785,17 @@ app.post("/api/cards/:id/charge", async (req: Request, res: Response) => {
     );
 
     if (!spendResult.ok) {
+      const verificationTrace: VerificationTrace = {
+        challengeStatus: 402,
+        payTo: x402Challenge.payTo,
+        amountXlm: x402Challenge.amountXlm,
+        contractId: CONTRACT_ID,
+        policyResult: "BLOCKED",
+        errorCode: spendResult.errorCode,
+        errorName: spendResult.errorName,
+        reason: spendResult.blockedReason,
+      };
+
       const ledgerEntry = appendLedgerEntry(state, {
         type: "blocked_fraud",
         status: "blocked",
@@ -792,6 +808,7 @@ app.post("/api/cards/:id/charge", async (req: Request, res: Response) => {
         errorCode: spendResult.errorCode,
         errorName: spendResult.errorName,
         blockedReason: spendResult.blockedReason,
+        verificationTrace,
       });
 
       const fullState = await buildFullState();
@@ -802,6 +819,7 @@ app.post("/api/cards/:id/charge", async (req: Request, res: Response) => {
         errorCode: spendResult.errorCode,
         errorName: spendResult.errorName,
         x402Challenge,
+        verificationTrace,
         ledgerEntry,
         state: fullState,
       });
@@ -842,6 +860,17 @@ app.post("/api/cards/:id/charge", async (req: Request, res: Response) => {
       return;
     }
 
+    const verificationTrace: VerificationTrace = {
+      challengeStatus: 402,
+      payTo: x402Challenge.payTo,
+      amountXlm: x402Challenge.amountXlm,
+      contractId: CONTRACT_ID,
+      policyResult: "APPROVED",
+      txHash: spendResult.txHash,
+      receiptId: spendResult.receiptId,
+      explorerUrl: `https://stellar.expert/explorer/testnet/tx/${spendResult.txHash}`,
+    };
+
     const ledgerEntry = appendLedgerEntry(state, {
       type: "settled_spend",
       status: "settled",
@@ -853,6 +882,7 @@ app.post("/api/cards/:id/charge", async (req: Request, res: Response) => {
       memo,
       txHash: spendResult.txHash,
       receiptId: spendResult.receiptId,
+      verificationTrace,
     });
 
     const fullState = await buildFullState();
@@ -864,11 +894,311 @@ app.post("/api/cards/:id/charge", async (req: Request, res: Response) => {
       x402Challenge,
       paymentResponse: unlockedJson.paymentResponse ?? null,
       vendorPayload: unlockedJson.data ?? null,
+      verificationTrace,
       ledgerEntry,
       state: fullState,
     });
   } catch (err) {
     res.status(500).json({ error: formatError(err) });
+  }
+});
+
+// -----------------------------------------------------------------------------
+// External AI Agent x402 Proxy Gateway (Scoped Per-Card API Key)
+// -----------------------------------------------------------------------------
+
+function extractCardApiKey(req: Request): string | null {
+  const direct = req.header("x-clearcap-key");
+  if (direct && direct.trim()) {
+    return direct.trim();
+  }
+  const auth = req.header("authorization");
+  if (auth && /^bearer\s+/i.test(auth.trim())) {
+    return auth.trim().replace(/^bearer\s+/i, "").trim();
+  }
+  return null;
+}
+
+function resolveProxyTargetUrl(rawUrl: string, req: Request): string {
+  const trimmed = rawUrl.trim();
+  if (!/^https?:\/\//i.test(trimmed)) {
+    throw new Error("targetUrl must start with http:// or https://");
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("targetUrl is not a valid URL");
+  }
+
+  if (parsed.pathname.replace(/\/+$/, "") === "/api/agent/fetch") {
+    throw new Error("Recursive proxy requests to /api/agent/fetch are not allowed");
+  }
+
+  // Safely route self-calls to local vendor endpoints without external proxy hairpin loops
+  const reqHosts = new Set<string>(["localhost", "127.0.0.1", "0.0.0.0", "[::1]"]);
+  const hostHeader = req.get("host");
+  if (hostHeader) {
+    reqHosts.add(hostHeader.split(":")[0].toLowerCase());
+  }
+  const forwardedHost = req.header("x-forwarded-host");
+  if (forwardedHost) {
+    for (const h of forwardedHost.split(",")) {
+      reqHosts.add(h.trim().split(":")[0].toLowerCase());
+    }
+  }
+
+  const isLocalVendorPath = /^\/api\/vendors\/[a-z0-9_-]+\/service\/?$/i.test(
+    parsed.pathname,
+  );
+  if (isLocalVendorPath && reqHosts.has(parsed.hostname.toLowerCase())) {
+    return `http://127.0.0.1:${PORT}${parsed.pathname}${parsed.search}`;
+  }
+
+  return parsed.toString();
+}
+
+async function parseUpstreamResponse(res: globalThis.Response): Promise<unknown> {
+  const contentType = res.headers.get("content-type") ?? "";
+  const text = await res.text();
+  if (contentType.includes("application/json")) {
+    try {
+      return JSON.parse(text);
+    } catch {
+      return text;
+    }
+  }
+  try {
+    return JSON.parse(text);
+  } catch {
+    return text;
+  }
+}
+
+app.post("/api/agent/fetch", async (req: Request, res: Response) => {
+  try {
+    const apiKey = extractCardApiKey(req);
+    if (!apiKey) {
+      res.status(401).json({
+        ok: false,
+        error: "Missing API key. Provide x-clearcap-key or Authorization: Bearer <key>.",
+      });
+      return;
+    }
+
+    const state = loadState(CONTRACT_ID);
+    const card = state.cards.find((c) => c.apiKey === apiKey);
+    if (!card) {
+      res.status(401).json({
+        ok: false,
+        error: "Invalid Clearcap card API key.",
+      });
+      return;
+    }
+
+    const rawTargetUrl = String(req.body?.targetUrl ?? "").trim();
+    if (!rawTargetUrl) {
+      res.status(400).json({ ok: false, error: "targetUrl is required." });
+      return;
+    }
+
+    let resolvedUrl: string;
+    try {
+      resolvedUrl = resolveProxyTargetUrl(rawTargetUrl, req);
+    } catch (urlErr) {
+      res.status(400).json({ ok: false, error: formatError(urlErr) });
+      return;
+    }
+
+    const rawMethod = String(req.body?.method ?? (req.body?.body !== undefined ? "POST" : "GET"))
+      .trim()
+      .toUpperCase();
+    if (rawMethod !== "GET" && rawMethod !== "POST") {
+      res.status(400).json({ ok: false, error: 'method must be "GET" or "POST".' });
+      return;
+    }
+
+    const upstreamBody =
+      rawMethod === "POST" && req.body?.body !== undefined
+        ? JSON.stringify(req.body.body)
+        : rawMethod === "POST"
+          ? JSON.stringify({})
+          : undefined;
+
+    // Step 1: Initial upstream call to targetUrl
+    const initialRes = await fetch(resolvedUrl, {
+      method: rawMethod,
+      headers:
+        rawMethod === "POST" ? { "Content-Type": "application/json" } : undefined,
+      body: upstreamBody,
+    });
+
+    if (initialRes.status !== 402) {
+      const passthroughBody = await parseUpstreamResponse(initialRes);
+      res.status(200).json({
+        ok: initialRes.ok,
+        passthrough: true,
+        status: initialRes.status,
+        vendorResponse: passthroughBody,
+        verificationTrace: null,
+      });
+      return;
+    }
+
+    // Step 2: Parse PAYMENT-REQUIRED challenge header (or 402 JSON fallback)
+    const paymentRequiredHeader = initialRes.headers.get("PAYMENT-REQUIRED");
+    const challengeBody = (await parseUpstreamResponse(initialRes)) as {
+      paymentRequired?: Record<string, unknown>;
+    };
+
+    let challengeObj: Record<string, unknown> | null = null;
+    if (paymentRequiredHeader) {
+      const trimmed = paymentRequiredHeader.trim();
+      const decoded = trimmed.startsWith("{")
+        ? trimmed
+        : Buffer.from(trimmed, "base64").toString("utf8");
+      challengeObj = JSON.parse(decoded) as Record<string, unknown>;
+    } else if (challengeBody && typeof challengeBody === "object" && challengeBody.paymentRequired) {
+      challengeObj = challengeBody.paymentRequired;
+    }
+
+    if (!challengeObj || typeof challengeObj.payTo !== "string") {
+      res.status(502).json({
+        ok: false,
+        error: "Upstream 402 response did not include a valid PAYMENT-REQUIRED payTo address.",
+      });
+      return;
+    }
+
+    const payTo = challengeObj.payTo.trim();
+    const rawAmountXlm = Number(challengeObj.amountXlm ?? challengeObj.amount);
+    if (!Number.isFinite(rawAmountXlm) || rawAmountXlm <= 0) {
+      res.status(502).json({
+        ok: false,
+        error: "Upstream 402 PAYMENT-REQUIRED header is missing a valid positive amountXlm.",
+      });
+      return;
+    }
+    const amountXlm = roundXlm(rawAmountXlm);
+
+    const matchedVendor = getVendorByAddress(payTo);
+    const vendorName =
+      typeof challengeObj.vendorName === "string" && challengeObj.vendorName.trim()
+        ? challengeObj.vendorName.trim()
+        : matchedVendor?.name ?? `External x402 (${payTo.slice(0, 6)}...${payTo.slice(-4)})`;
+    const memo =
+      typeof req.body?.memo === "string" && req.body.memo.trim()
+        ? req.body.memo.trim()
+        : `Agent proxy call → ${vendorName}`;
+
+    // Step 3: Enforce card policy live on Soroban spend_vault
+    const spendResult = await executeCardSpend(card.id, payTo, amountXlm, memo);
+
+    if (!spendResult.ok) {
+      const verificationTrace: VerificationTrace = {
+        challengeStatus: 402,
+        payTo,
+        amountXlm,
+        contractId: CONTRACT_ID,
+        policyResult: "BLOCKED",
+        errorCode: spendResult.errorCode,
+        errorName: spendResult.errorName,
+        reason: spendResult.blockedReason,
+      };
+
+      const ledgerEntry = appendLedgerEntry(state, {
+        type: "blocked_fraud",
+        status: "blocked",
+        cardId: card.id,
+        cardLabel: card.label,
+        vendorId: matchedVendor?.id,
+        vendorName,
+        amountXlm,
+        memo,
+        errorCode: spendResult.errorCode,
+        errorName: spendResult.errorName,
+        blockedReason: spendResult.blockedReason,
+        verificationTrace,
+      });
+
+      const fullState = await buildFullState();
+      res.status(403).json({
+        ok: false,
+        blocked: true,
+        errorCode: spendResult.errorCode,
+        errorName: spendResult.errorName,
+        reason: spendResult.blockedReason,
+        verificationTrace,
+        ledgerEntry,
+        state: fullState,
+      });
+      return;
+    }
+
+    // Step 4: Retry upstream targetUrl with PAYMENT-SIGNATURE proof
+    const paymentSig = Buffer.from(
+      JSON.stringify({
+        txHash: spendResult.txHash,
+        cardId: card.id,
+        receiptId: spendResult.receiptId,
+      }),
+      "utf8",
+    ).toString("base64");
+
+    const retryHeaders: Record<string, string> = {
+      "PAYMENT-SIGNATURE": paymentSig,
+    };
+    if (rawMethod === "POST") {
+      retryHeaders["Content-Type"] = "application/json";
+    }
+
+    const unlockedRes = await fetch(resolvedUrl, {
+      method: rawMethod,
+      headers: retryHeaders,
+      body: upstreamBody,
+    });
+
+    const vendorResponse = await parseUpstreamResponse(unlockedRes);
+    const verificationTrace: VerificationTrace = {
+      challengeStatus: 402,
+      payTo,
+      amountXlm,
+      contractId: CONTRACT_ID,
+      policyResult: "APPROVED",
+      txHash: spendResult.txHash,
+      receiptId: spendResult.receiptId,
+      explorerUrl: `https://stellar.expert/explorer/testnet/tx/${spendResult.txHash}`,
+    };
+
+    const ledgerEntry = appendLedgerEntry(state, {
+      type: "settled_spend",
+      status: "settled",
+      cardId: card.id,
+      cardLabel: card.label,
+      vendorId: matchedVendor?.id,
+      vendorName,
+      amountXlm,
+      memo,
+      txHash: spendResult.txHash,
+      receiptId: spendResult.receiptId,
+      verificationTrace,
+    });
+
+    const fullState = await buildFullState();
+    res.status(200).json({
+      ok: true,
+      blocked: false,
+      txHash: spendResult.txHash,
+      receiptId: spendResult.receiptId,
+      paidXlm: amountXlm,
+      vendorResponse,
+      verificationTrace,
+      ledgerEntry,
+      state: fullState,
+    });
+  } catch (err) {
+    res.status(500).json({ ok: false, error: formatError(err) });
   }
 });
 

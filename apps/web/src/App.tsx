@@ -17,9 +17,11 @@ import {
   stellarExpertContractUrl,
 } from "./api";
 import { CardsTreasuryTab } from "./components/CardsTreasuryTab";
+import { ClearcapLogo } from "./components/ClearcapLogo";
 import { EscrowTab } from "./components/EscrowTab";
 import { LiveChargeTab } from "./components/LiveChargeTab";
 import { ReceiptsLedgerTab } from "./components/ReceiptsLedgerTab";
+import { WalletBar, type ToastAction } from "./components/WalletBar";
 import { WelcomeScreen } from "./components/WelcomeScreen";
 import type { WorkspaceStateResponse } from "./types";
 
@@ -28,6 +30,7 @@ type TabId = "cards" | "charge" | "escrow" | "ledger";
 interface ToastState {
   kind: "success" | "error";
   message: string;
+  action?: ToastAction;
 }
 
 export function App() {
@@ -40,9 +43,12 @@ export function App() {
   const [activeTab, setActiveTab] = useState<TabId>("cards");
   const [toast, setToast] = useState<ToastState | null>(null);
 
-  const notify = useCallback((kind: "success" | "error", message: string) => {
-    setToast({ kind, message });
-  }, []);
+  const notify = useCallback(
+    (kind: "success" | "error", message: string, action?: ToastAction) => {
+      setToast({ kind, message, action });
+    },
+    [],
+  );
 
   useEffect(() => {
     if (!toast) return;
@@ -166,67 +172,22 @@ export function App() {
           bootstrapping={bootstrapping}
           onBootstrap={handleBootstrap}
         />
-        {showResetModal && (
-        <div
-          className="modal-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="reset-sandbox-modal-title"
-        >
-          <div className="modal-card" style={{ maxWidth: 440 }}>
-            <div className="modal-header">
-              <h2 id="reset-sandbox-modal-title" className="modal-title">
-                Reset Testnet Sandbox?
-              </h2>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => !resetting && setShowResetModal(false)}
-                aria-label="Close modal"
-              >
-                <X size={15} />
-              </button>
-            </div>
-            <div className="modal-body">
-              <p style={{ margin: 0, fontSize: 14, color: "#6E6A63" }}>
-                This clears local workspace history and generates a fresh set of
-                Stellar Testnet accounts so you can run a clean demo from
-                scratch. Previously settled transactions remain permanently
-                verifiable on Stellar Expert.
-              </p>
-            </div>
-            <div className="modal-footer">
-              <button
-                type="button"
-                className="btn btn-secondary"
-                disabled={resetting}
-                onClick={() => setShowResetModal(false)}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="btn btn-crimson"
-                disabled={resetting}
-                onClick={() => void handleResetSandbox()}
-              >
-                {resetting ? (
-                  <>
-                    <Loader2 size={14} className="spin" />
-                    <span>Resetting...</span>
-                  </>
-                ) : (
-                  <span>Confirm Reset</span>
-                )}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {toast && (
+        {toast && (
           <div className={`toast ${toast.kind}`} role="status">
-            <span>{toast.message}</span>
+            <div>
+              <div>{toast.message}</div>
+              {toast.action && (
+                <a
+                  href={toast.action.url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="toast-link"
+                >
+                  <span>{toast.action.label}</span>
+                  <ExternalLink size={12} />
+                </a>
+              )}
+            </div>
             <button
               type="button"
               className="toast-close"
@@ -245,11 +206,7 @@ export function App() {
     <div className="app-shell">
       <aside className="sidebar">
         <div className="brand-lockup">
-          <div className="brand-mark">C</div>
-          <div>
-            <div className="brand-name">Clearcap</div>
-            <div className="brand-sub">Spend Controls &amp; Escrow</div>
-          </div>
+          <ClearcapLogo size={34} subtitle="Spend Controls & Escrow" />
         </div>
 
         <nav className="nav-list" aria-label="Workspace sections">
@@ -345,6 +302,12 @@ export function App() {
       </aside>
 
       <main className="main-area">
+        <WalletBar
+          treasuryBalanceXlm={state.kpis.treasuryBalanceXlm}
+          ownerAddress={state.ownerAddress}
+          onNotify={notify}
+        />
+
         {activeTab === "cards" && (
           <CardsTreasuryTab
             state={state}
@@ -429,7 +392,20 @@ export function App() {
 
       {toast && (
         <div className={`toast ${toast.kind}`} role="status">
-          <span>{toast.message}</span>
+          <div>
+            <div>{toast.message}</div>
+            {toast.action && (
+              <a
+                href={toast.action.url}
+                target="_blank"
+                rel="noreferrer"
+                className="toast-link"
+              >
+                <span>{toast.action.label}</span>
+                <ExternalLink size={12} />
+              </a>
+            )}
+          </div>
           <button
             type="button"
             className="toast-close"

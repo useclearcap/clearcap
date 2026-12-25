@@ -1,10 +1,17 @@
 import type {
+  AgentProxyResponse,
   ChargeResponse,
   EscrowCreateResponse,
   WorkspaceStateResponse,
 } from "./types";
 
 const API_BASE = (import.meta.env.VITE_API_URL || "").replace(/\/$/, "");
+
+export function getApiOriginForSnippets(): string {
+  if (API_BASE) return API_BASE;
+  if (typeof window !== "undefined") return window.location.origin;
+  return "http://localhost:4000";
+}
 
 async function requestJson<T>(
   path: string,
@@ -134,6 +141,58 @@ export function chargeCard(
     method: "POST",
     body: JSON.stringify(input),
   });
+}
+
+export async function callAgentProxy(
+  apiKey: string,
+  input: {
+    targetUrl: string;
+    method?: "GET" | "POST";
+    body?: unknown;
+    memo?: string;
+  },
+): Promise<AgentProxyResponse> {
+  const response = await fetch(`${API_BASE}/api/agent/fetch`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-clearcap-key": apiKey,
+    },
+    body: JSON.stringify(input),
+  });
+
+  const data = (await response.json().catch(() => ({}))) as AgentProxyResponse;
+
+  // HTTP 403 with blocked: true is a valid on-chain policy enforcement response
+  if (response.status === 403 && data.blocked) {
+    return data;
+  }
+
+  if (!response.ok) {
+    throw new Error(data.error || `Agent gateway error (${response.status})`);
+  }
+
+  return data;
+}
+
+export async function fetchHorizonTestnetBalance(
+  publicKey: string,
+): Promise<number> {
+  try {
+    const res = await fetch(
+      `https://horizon-testnet.stellar.org/accounts/${encodeURIComponent(publicKey)}`,
+    );
+    if (!res.ok) return 0;
+    const data = (await res.json()) as {
+      balances?: Array<{ asset_type: string; balance: string }>;
+    };
+    const native = data.balances?.find((b) => b.asset_type === "native");
+    if (!native) return 0;
+    const val = Number.parseFloat(native.balance);
+    return Number.isFinite(val) ? Math.round(val * 100) / 100 : 0;
+  } catch {
+    return 0;
+  }
 }
 
 export function createEscrow(input: {

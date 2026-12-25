@@ -16,7 +16,12 @@ import {
   stellarExpertTxUrl,
   toggleCardFreeze,
 } from "../api";
-import type { ChargeResponse, WorkspaceStateResponse } from "../types";
+import type {
+  ChargeResponse,
+  VerificationTrace,
+  WorkspaceStateResponse,
+} from "../types";
+import { VerificationDrawer } from "./VerificationDrawer";
 
 interface LiveChargeTabProps {
   state: WorkspaceStateResponse;
@@ -153,6 +158,24 @@ export function LiveChargeTab({
   const remainingDaily = selectedCard
     ? Math.max(0, selectedCard.dailyLimitXlm - selectedCard.spentTodayXlm)
     : 0;
+
+  const activeTrace: VerificationTrace | null = lastResult
+    ? lastResult.verificationTrace ?? {
+        challengeStatus: 402,
+        payTo: lastResult.x402Challenge?.payTo ?? "",
+        amountXlm: lastResult.x402Challenge?.amountXlm ?? 0,
+        contractId: state.contractId,
+        policyResult: lastResult.blocked ? "BLOCKED" : "APPROVED",
+        errorCode: lastResult.errorCode,
+        errorName: lastResult.errorName,
+        reason: lastResult.reason,
+        txHash: lastResult.txHash,
+        receiptId: lastResult.receiptId,
+        explorerUrl: lastResult.txHash
+          ? stellarExpertTxUrl(lastResult.txHash)
+          : undefined,
+      }
+    : null;
 
   return (
     <div>
@@ -587,6 +610,8 @@ export function LiveChargeTab({
                 </div>
               </div>
 
+              {activeTrace && <VerificationDrawer trace={activeTrace} />}
+
               {selectedCard?.frozen && (
                 <div style={{ marginTop: 14 }}>
                   <button
@@ -718,6 +743,8 @@ export function LiveChargeTab({
                   )}
                 </div>
               )}
+
+              {activeTrace && <VerificationDrawer trace={activeTrace} />}
             </div>
           )}
         </div>

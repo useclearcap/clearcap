@@ -276,6 +276,10 @@ export function getVendorById(vendorId: string): VendorPublic | undefined {
   return getVendorsPublic().find((v) => v.id === vendorId);
 }
 
+export function getVendorByAddress(publicKey: string): VendorPublic | undefined {
+  return getVendorsPublic().find((v) => v.publicKey === publicKey);
+}
+
 export function getWorkerPublic(): {
   id: string;
   name: string;
@@ -787,7 +791,15 @@ export async function executeCardSpend(
   }
 
   const vendor = getVendorById(vendorIdOrAddress);
-  const merchantAddress = vendor ? vendor.publicKey : vendorIdOrAddress;
+  const merchantAddress = vendor ? vendor.publicKey : vendorIdOrAddress.trim();
+  let merchantScVal: xdr.ScVal;
+  try {
+    merchantScVal = new Address(merchantAddress).toScVal();
+  } catch {
+    throw new Error(
+      `Invalid merchant Stellar address received in payment challenge: ${merchantAddress}`,
+    );
+  }
   const spenderKp = Keypair.fromSecret(spenderRecord.secret);
   const amountStroops = xlmToStroops(amountXlm);
 
@@ -797,7 +809,7 @@ export async function executeCardSpend(
       "spend",
       [
         nativeToScVal(BigInt(cardId), { type: "u64" }),
-        new Address(merchantAddress).toScVal(),
+        merchantScVal,
         nativeToScVal(amountStroops, { type: "i128" }),
         nativeToScVal(memo.slice(0, 120), { type: "string" }),
       ],

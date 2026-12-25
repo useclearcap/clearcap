@@ -2,10 +2,17 @@ import { useState, type FormEvent } from "react";
 import {
   ArrowDownLeft,
   ArrowUpRight,
+  Bot,
+  Check,
+  CheckCircle2,
+  Copy,
   CreditCard,
   ExternalLink,
+  Eye,
+  EyeOff,
   Flame,
   Loader2,
+  Play,
   Plus,
   ShieldAlert,
   SlidersHorizontal,
@@ -15,9 +22,11 @@ import {
   X,
 } from "lucide-react";
 import {
+  callAgentProxy,
   depositTreasury,
   formatExpiryDate,
   formatXlm,
+  getApiOriginForSnippets,
   issueCard,
   shortAddress,
   stellarExpertTxUrl,
@@ -25,7 +34,12 @@ import {
   updateCardPolicy,
   withdrawTreasury,
 } from "../api";
-import type { SpendCard, WorkspaceStateResponse } from "../types";
+import type {
+  AgentProxyResponse,
+  SpendCard,
+  WorkspaceStateResponse,
+} from "../types";
+import { VerificationDrawer } from "./VerificationDrawer";
 
 interface CardsTreasuryTabProps {
   state: WorkspaceStateResponse;
@@ -63,6 +77,17 @@ export function CardsTreasuryTab({
   const [editExpiresInDays, setEditExpiresInDays] = useState("30");
   const [editVendors, setEditVendors] = useState<string[]>([]);
   const [updatingPolicy, setUpdatingPolicy] = useState(false);
+
+  // Connect AI Agent modal state
+  const [agentModalCard, setAgentModalCard] = useState<SpendCard | null>(null);
+  const [revealKey, setRevealKey] = useState(false);
+  const [copiedItem, setCopiedItem] = useState<"key" | "snippet" | null>(null);
+  const [snippetTab, setSnippetTab] = useState<"curl" | "node">("curl");
+  const [proxyVendorId, setProxyVendorId] = useState<string>("cloudcompute");
+  const [runningProxyTest, setRunningProxyTest] = useState(false);
+  const [proxyResult, setProxyResult] = useState<AgentProxyResponse | null>(
+    null,
+  );
 
   const vendorNameMap = new Map<string, string>(
     state.vendors.map((v) => [v.id, v.name]),
@@ -189,6 +214,99 @@ export function CardsTreasuryTab({
       );
     } finally {
       setUpdatingPolicy(false);
+    }
+  }
+
+  function openConnectAgent(card: SpendCard) {
+    setAgentModalCard(card);
+    setRevealKey(false);
+    setCopiedItem(null);
+    setProxyResult(null);
+    setProxyVendorId("cloudcompute");
+  }
+
+  async function handleCopy(text: string, item: "key" | "snippet") {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedItem(item);
+      window.setTimeout(() => setCopiedItem(null), 2000);
+    } catch {
+      onNotify("error", "Clipboard permission denied. Select and copy manually.");
+    }
+  }
+
+  function buildAgentSnippet(card: SpendCard, tab: "curl" | "node"): string {
+    const apiOrigin = getApiOriginForSnippets();
+    const targetUrl = `${apiOrigin}/api/vendors/${proxyVendorId}/service`;
+    const keyDisplay = revealKey ? card.apiKey : "cc_live_YOUR_CARD_API_KEY";
+
+    if (tab === "curl") {
+      return `curl -X POST "${apiOrigin}/api/agent/fetch" \\
+  -H "Content-Type: application/json" \\
+  -H "x-clearcap-key: ${keyDisplay}" \\
+  -d '{
+    "targetUrl": "${targetUrl}",
+    "method": "POST",
+    "memo": "External agent API request"
+  }'`;
+    }
+
+    return `const res = await fetch("${apiOrigin}/api/agent/fetch", {
+  method: "POST",
+  headers: {
+    "Content-Type": "application/json",
+    "x-clearcap-key": "${keyDisplay}",
+  },
+  body: JSON.stringify({
+    targetUrl: "${targetUrl}",
+    method: "POST",
+    memo: "External agent API request",
+  }),
+});
+const data = await res.json();
+console.log(data);`;
+  }
+
+  async function handleRunProxyTest() {
+    if (!agentModalCard) return;
+    setRunningProxyTest(true);
+    setProxyResult(null);
+    try {
+      const apiOrigin = getApiOriginForSnippets();
+      const targetUrl = `${apiOrigin}/api/vendors/${proxyVendorId}/service`;
+      const result = await callAgentProxy(agentModalCard.apiKey, {
+        targetUrl,
+        method: "POST",
+        memo: `Live AI Agent Proxy Test (${proxyVendorId})`,
+      });
+      setProxyResult(result);
+      if (result.state) {
+        onStateChange(result.state);
+        const refreshed = result.state.cards.find(
+          (c) => c.id === agentModalCard.id,
+        );
+        if (refreshed) {
+          setAgentModalCard(refreshed);
+        }
+      }
+      if (result.blocked) {
+        onNotify(
+          "error",
+          `Proxy Blocked (HTTP 403): ${result.reason ?? "Rejected by on-chain card policy"}`,
+        );
+      } else {
+        onNotify(
+          "success",
+          `External Agent Proxy settled ${formatXlm(result.paidXlm ?? 0)} and unlocked vendor response.`,
+        );
+      }
+    } catch (err) {
+      onNotify(
+        "error",
+        err instanceof Error ? err.message : "Agent proxy test failed.",
+      );
+    } finally {
+      setRunningProxyTest(false);
     }
   }
 
@@ -488,7 +606,16 @@ export function CardsTreasuryTab({
                       <span />
                     )}
 
-                    <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() => openConnectAgent(card)}
+                      >
+                        <Bot size={13} />
+                        <span>Connect AI Agent</span>
+                      </button>
+
                       <button
                         type="button"
                         className="btn btn-secondary btn-sm"
@@ -801,6 +928,272 @@ export function CardsTreasuryTab({
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Connect AI Agent Gateway Modal */}
+      {agentModalCard && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="connect-agent-modal-title"
+        >
+          <div className="modal-card modal-card-wide">
+            <div className="modal-header">
+              <div>
+                <h2 id="connect-agent-modal-title" className="modal-title">
+                  Connect AI Agent — {agentModalCard.label}
+                </h2>
+                <div style={{ fontSize: 12.5, color: "#6E6A63", marginTop: 2 }}>
+                  Route any external agent&apos;s paid API calls through Clearcap&apos;s
+                  policy-enforced x402 gateway.
+                </div>
+              </div>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => !runningProxyTest && setAgentModalCard(null)}
+                aria-label="Close modal"
+              >
+                <X size={15} />
+              </button>
+            </div>
+
+            <div className="modal-body" style={{ maxHeight: "76vh", overflowY: "auto" }}>
+              {/* Scoped Card API Key */}
+              <div className="field-group">
+                <div className="field-label">
+                  Scoped Card API Key (<code className="mono">x-clearcap-key</code>)
+                </div>
+                <div className="api-key-box">
+                  <span
+                    className="mono"
+                    style={{
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {revealKey
+                      ? agentModalCard.apiKey
+                      : `cc_live_${"•".repeat(20)}${agentModalCard.apiKey.slice(-4)}`}
+                  </span>
+                  <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => setRevealKey((prev) => !prev)}
+                      aria-label={revealKey ? "Hide API key" : "Reveal API key"}
+                    >
+                      {revealKey ? <EyeOff size={13} /> : <Eye size={13} />}
+                      <span>{revealKey ? "Hide" : "Reveal"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() =>
+                        void handleCopy(agentModalCard.apiKey, "key")
+                      }
+                    >
+                      {copiedItem === "key" ? (
+                        <Check size={13} color="#2E6F40" />
+                      ) : (
+                        <Copy size={13} />
+                      )}
+                      <span>{copiedItem === "key" ? "Copied" : "Copy"}</span>
+                    </button>
+                  </div>
+                </div>
+                <div className="field-hint">
+                  Scoped strictly to Card #{agentModalCard.id} (
+                  {formatXlm(agentModalCard.perTxLimitXlm)} per-tx ·{" "}
+                  {formatXlm(agentModalCard.dailyLimitXlm)} daily). Never
+                  exposes company treasury keys.
+                </div>
+              </div>
+
+              {/* Copy-Paste Integration Snippets */}
+              <div className="field-group">
+                <div className="code-tabs">
+                  <div className="code-tab-group">
+                    <button
+                      type="button"
+                      className={`code-tab ${snippetTab === "curl" ? "active" : ""}`}
+                      onClick={() => setSnippetTab("curl")}
+                    >
+                      cURL
+                    </button>
+                    <button
+                      type="button"
+                      className={`code-tab ${snippetTab === "node" ? "active" : ""}`}
+                      onClick={() => setSnippetTab("node")}
+                    >
+                      Node.js fetch
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() =>
+                      void handleCopy(
+                        buildAgentSnippet(agentModalCard, snippetTab),
+                        "snippet",
+                      )
+                    }
+                  >
+                    {copiedItem === "snippet" ? (
+                      <Check size={13} color="#2E6F40" />
+                    ) : (
+                      <Copy size={13} />
+                    )}
+                    <span>
+                      {copiedItem === "snippet" ? "Copied" : "Copy Snippet"}
+                    </span>
+                  </button>
+                </div>
+
+                <pre className="code-block">
+                  {buildAgentSnippet(agentModalCard, snippetTab)}
+                </pre>
+              </div>
+
+              {/* 1-Click Live Proxy Test */}
+              <div
+                style={{
+                  padding: "14px 16px",
+                  borderRadius: 10,
+                  background: "#FAF9F6",
+                  border: "1px solid #E7E3DC",
+                }}
+              >
+                <div
+                  style={{
+                    fontSize: 13.5,
+                    fontWeight: 600,
+                    marginBottom: 8,
+                  }}
+                >
+                  Verify Live Gateway Without Opening a Terminal
+                </div>
+                <div
+                  style={{
+                    display: "flex",
+                    gap: 8,
+                    flexWrap: "wrap",
+                    alignItems: "center",
+                  }}
+                >
+                  <select
+                    className="select"
+                    value={proxyVendorId}
+                    onChange={(e) => setProxyVendorId(e.target.value)}
+                    aria-label="Select paywall target for live proxy test"
+                    style={{ flex: 1, minWidth: 200 }}
+                  >
+                    {state.vendors.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.name} ({formatXlm(v.defaultPriceXlm)})
+                        {!v.verified ? " — Unapproved" : ""}
+                      </option>
+                    ))}
+                  </select>
+
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    disabled={runningProxyTest}
+                    onClick={() => void handleRunProxyTest()}
+                  >
+                    {runningProxyTest ? (
+                      <>
+                        <Loader2 size={14} className="spin" />
+                        <span>Running x402 Proxy...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Play size={13} />
+                        <span>Run Live Proxy Test</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+
+                {proxyResult && (
+                  <div style={{ marginTop: 12 }}>
+                    {proxyResult.blocked ? (
+                      <div className="result-banner blocked" style={{ padding: 14 }}>
+                        <div
+                          className="result-banner-title"
+                          style={{ fontSize: 14.5 }}
+                        >
+                          <ShieldAlert size={17} />
+                          <span>HTTP 403 — Blocked On-Chain</span>
+                        </div>
+                        <div
+                          style={{
+                            marginTop: 6,
+                            fontSize: 13,
+                            fontWeight: 600,
+                            color: "#1A1918",
+                          }}
+                        >
+                          {proxyResult.reason}
+                        </div>
+                        {proxyResult.verificationTrace && (
+                          <VerificationDrawer
+                            trace={proxyResult.verificationTrace}
+                          />
+                        )}
+                      </div>
+                    ) : (
+                      <div className="result-banner settled" style={{ padding: 14 }}>
+                        <div
+                          className="result-banner-title"
+                          style={{ fontSize: 14.5 }}
+                        >
+                          <CheckCircle2 size={17} />
+                          <span>
+                            HTTP 200 — Settled {formatXlm(proxyResult.paidXlm ?? 0)}{" "}
+                            &amp; Unlocked
+                          </span>
+                        </div>
+                        {proxyResult.txHash && (
+                          <div style={{ marginTop: 8 }}>
+                            <a
+                              href={stellarExpertTxUrl(proxyResult.txHash)}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="expert-link"
+                            >
+                              <span>Verify TX on Stellar Expert</span>
+                              <ExternalLink size={12} />
+                            </a>
+                          </div>
+                        )}
+                        {proxyResult.verificationTrace && (
+                          <VerificationDrawer
+                            trace={proxyResult.verificationTrace}
+                          />
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setAgentModalCard(null)}
+              >
+                Done
+              </button>
+            </div>
           </div>
         </div>
       )}

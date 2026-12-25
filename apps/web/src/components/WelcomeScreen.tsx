@@ -9,6 +9,7 @@ import {
   ShieldCheck,
 } from "lucide-react";
 import { stellarExpertContractUrl } from "../api";
+import { ClearcapLogo } from "./ClearcapLogo";
 
 interface WelcomeScreenProps {
   contractId: string;
@@ -54,13 +55,10 @@ export function WelcomeScreen({
             flexWrap: "wrap",
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-            <div className="brand-mark">C</div>
-            <div>
-              <div className="brand-name">Clearcap</div>
-              <div className="brand-sub">Corporate Spend Control for AI Teams</div>
-            </div>
-          </div>
+          <ClearcapLogo
+            size={36}
+            subtitle="Corporate Spend Control for AI Teams"
+          />
 
           <a
             href={stellarExpertContractUrl(contractId)}

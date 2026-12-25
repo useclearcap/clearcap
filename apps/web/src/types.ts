@@ -20,6 +20,7 @@ export interface WorkerPublic {
 export interface SpendCard {
   id: number;
   label: string;
+  apiKey: string;
   spenderPublicKey: string;
   perTxLimitXlm: number;
   dailyLimitXlm: number;
@@ -31,6 +32,20 @@ export interface SpendCard {
   frozen: boolean;
   issuedTxHash: string;
   createdAt: string;
+}
+
+export interface VerificationTrace {
+  challengeStatus: number;
+  payTo: string;
+  amountXlm: number;
+  contractId: string;
+  policyResult: "APPROVED" | "BLOCKED";
+  errorCode?: number;
+  errorName?: string;
+  reason?: string;
+  txHash?: string;
+  receiptId?: number;
+  explorerUrl?: string;
 }
 
 export type EscrowStatus =
@@ -85,6 +100,7 @@ export interface LedgerEntry {
   errorCode?: number;
   errorName?: string;
   blockedReason?: string;
+  verificationTrace?: VerificationTrace;
 }
 
 export interface KpiSummary {
@@ -135,8 +151,27 @@ export interface ChargeResponse {
   x402Challenge?: X402Challenge;
   paymentResponse?: Record<string, unknown> | null;
   vendorPayload?: Record<string, unknown> | null;
+  verificationTrace?: VerificationTrace;
   ledgerEntry?: LedgerEntry;
   state: WorkspaceStateResponse;
+}
+
+export interface AgentProxyResponse {
+  ok: boolean;
+  blocked?: boolean;
+  passthrough?: boolean;
+  status?: number;
+  error?: string;
+  errorCode?: number;
+  errorName?: string;
+  reason?: string;
+  txHash?: string;
+  receiptId?: number;
+  paidXlm?: number;
+  vendorResponse?: unknown;
+  verificationTrace?: VerificationTrace | null;
+  ledgerEntry?: LedgerEntry;
+  state?: WorkspaceStateResponse;
 }
 
 export interface EscrowCreateResponse {

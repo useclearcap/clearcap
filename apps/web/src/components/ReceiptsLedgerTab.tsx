@@ -1,12 +1,17 @@
-import { useState } from "react";
-import { Download, ExternalLink } from "lucide-react";
+import { Fragment, useState } from "react";
+import { ChevronDown, ChevronUp, Download, ExternalLink } from "lucide-react";
 import {
   formatDateTime,
   formatXlm,
   getCsvExportUrl,
   stellarExpertTxUrl,
 } from "../api";
-import type { LedgerEntry, WorkspaceStateResponse } from "../types";
+import type {
+  LedgerEntry,
+  VerificationTrace,
+  WorkspaceStateResponse,
+} from "../types";
+import { VerificationDrawer } from "./VerificationDrawer";
 
 interface ReceiptsLedgerTabProps {
   state: WorkspaceStateResponse;
@@ -48,6 +53,38 @@ function statusBadge(entry: LedgerEntry): { label: string; className: string } {
 
 export function ReceiptsLedgerTab({ state }: ReceiptsLedgerTabProps) {
   const [filter, setFilter] = useState<LedgerFilter>("all");
+  const [expandedId, setExpandedId] = useState<string | null>(null);
+
+  const vendorAddressMap = new Map<string, string>(
+    state.vendors.map((v) => [v.id, v.publicKey]),
+  );
+
+  function buildRowTrace(entry: LedgerEntry): VerificationTrace {
+    if (entry.verificationTrace) {
+      return entry.verificationTrace;
+    }
+    const payTo =
+      (entry.vendorId ? vendorAddressMap.get(entry.vendorId) : undefined) ??
+      (entry.type.startsWith("escrow_")
+        ? state.worker.publicKey
+        : state.ownerAddress);
+    return {
+      challengeStatus:
+        entry.type === "settled_spend" || entry.type === "blocked_fraud"
+          ? 402
+          : 200,
+      payTo,
+      amountXlm: entry.amountXlm,
+      contractId: state.contractId,
+      policyResult: entry.status === "blocked" ? "BLOCKED" : "APPROVED",
+      errorCode: entry.errorCode,
+      errorName: entry.errorName,
+      reason: entry.blockedReason,
+      txHash: entry.txHash,
+      receiptId: entry.receiptId,
+      explorerUrl: entry.txHash ? stellarExpertTxUrl(entry.txHash) : undefined,
+    };
+  }
 
   const filtered = state.ledger.filter((entry) => {
     if (filter === "all") return true;
@@ -140,65 +177,103 @@ export function ReceiptsLedgerTab({ state }: ReceiptsLedgerTabProps) {
             <tbody>
               {filtered.map((entry) => {
                 const badge = statusBadge(entry);
+                const isExpanded = expandedId === entry.id;
                 return (
-                  <tr key={entry.id}>
-                    <td style={{ whiteSpace: "nowrap", color: "#6E6A63" }}>
-                      {formatDateTime(entry.timestamp)}
-                    </td>
-                    <td style={{ fontWeight: 600, whiteSpace: "nowrap" }}>
-                      {eventTypeLabel(entry)}
-                    </td>
-                    <td>{entry.cardLabel}</td>
-                    <td>{entry.vendorName}</td>
-                    <td style={{ maxWidth: 300 }}>
-                      <div>{entry.memo}</div>
-                      {entry.blockedReason && (
+                  <Fragment key={entry.id}>
+                    <tr>
+                      <td style={{ whiteSpace: "nowrap", color: "#6E6A63" }}>
+                        {formatDateTime(entry.timestamp)}
+                      </td>
+                      <td style={{ fontWeight: 600, whiteSpace: "nowrap" }}>
+                        {eventTypeLabel(entry)}
+                      </td>
+                      <td>{entry.cardLabel}</td>
+                      <td>{entry.vendorName}</td>
+                      <td style={{ maxWidth: 300 }}>
+                        <div>{entry.memo}</div>
+                        {entry.blockedReason && (
+                          <div
+                            style={{
+                              fontSize: 12,
+                              color: "#B42318",
+                              fontWeight: 500,
+                              marginTop: 2,
+                            }}
+                          >
+                            {entry.blockedReason}
+                            {entry.errorName ? ` (${entry.errorName})` : ""}
+                          </div>
+                        )}
+                      </td>
+                      <td
+                        className="tabular"
+                        style={{
+                          textAlign: "right",
+                          fontWeight: 600,
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {formatXlm(entry.amountXlm)}
+                      </td>
+                      <td>
+                        <span className={`badge ${badge.className}`}>
+                          {badge.label}
+                        </span>
+                      </td>
+                      <td style={{ whiteSpace: "nowrap" }}>
                         <div
                           style={{
-                            fontSize: 12,
-                            color: "#B42318",
-                            fontWeight: 500,
-                            marginTop: 2,
+                            display: "inline-flex",
+                            alignItems: "center",
+                            gap: 10,
                           }}
                         >
-                          {entry.blockedReason}
-                          {entry.errorName ? ` (${entry.errorName})` : ""}
+                          {entry.txHash ? (
+                            <a
+                              href={stellarExpertTxUrl(entry.txHash)}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="expert-link"
+                            >
+                              <span>Stellar Expert</span>
+                              <ExternalLink size={12} />
+                            </a>
+                          ) : (
+                            <span style={{ fontSize: 12, color: "#989289" }}>
+                              Blocked pre-settlement
+                            </span>
+                          )}
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
+                            style={{ padding: "3px 8px", fontSize: 11.5 }}
+                            onClick={() =>
+                              setExpandedId(isExpanded ? null : entry.id)
+                            }
+                            aria-expanded={isExpanded}
+                          >
+                            <span>Proof</span>
+                            {isExpanded ? (
+                              <ChevronUp size={12} />
+                            ) : (
+                              <ChevronDown size={12} />
+                            )}
+                          </button>
                         </div>
-                      )}
-                    </td>
-                    <td
-                      className="tabular"
-                      style={{
-                        textAlign: "right",
-                        fontWeight: 600,
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {formatXlm(entry.amountXlm)}
-                    </td>
-                    <td>
-                      <span className={`badge ${badge.className}`}>
-                        {badge.label}
-                      </span>
-                    </td>
-                    <td style={{ whiteSpace: "nowrap" }}>
-                      {entry.txHash ? (
-                        <a
-                          href={stellarExpertTxUrl(entry.txHash)}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="expert-link"
-                        >
-                          <span>Stellar Expert</span>
-                          <ExternalLink size={12} />
-                        </a>
-                      ) : (
-                        <span style={{ fontSize: 12, color: "#989289" }}>
-                          Blocked pre-settlement
-                        </span>
-                      )}
-                    </td>
-                  </tr>
+                      </td>
+                    </tr>
+                    {isExpanded && (
+                      <tr className="ledger-detail-row">
+                        <td colSpan={8}>
+                          <VerificationDrawer
+                            trace={buildRowTrace(entry)}
+                            defaultOpen
+                            hideToggle
+                          />
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
                 );
               })}
             </tbody>

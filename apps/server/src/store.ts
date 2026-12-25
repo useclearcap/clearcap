@@ -1,6 +1,11 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+export function generateCardApiKey(): string {
+  return `cc_live_${crypto.randomBytes(12).toString("hex")}`;
+}
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -25,6 +30,7 @@ export type EscrowStatusName =
 export interface StoredCard {
   id: number;
   label: string;
+  apiKey: string;
   spenderPublicKey: string;
   perTxLimitXlm: number;
   dailyLimitXlm: number;
@@ -36,6 +42,20 @@ export interface StoredCard {
   frozen: boolean;
   issuedTxHash: string;
   createdAt: string;
+}
+
+export interface VerificationTrace {
+  challengeStatus: number;
+  payTo: string;
+  amountXlm: number;
+  contractId: string;
+  policyResult: "APPROVED" | "BLOCKED";
+  errorCode?: number;
+  errorName?: string;
+  reason?: string;
+  txHash?: string;
+  receiptId?: number;
+  explorerUrl?: string;
 }
 
 export interface StoredEscrow {
@@ -83,6 +103,7 @@ export interface LedgerEntry {
   errorCode?: number;
   errorName?: string;
   blockedReason?: string;
+  verificationTrace?: VerificationTrace;
 }
 
 export interface WorkspaceState {
@@ -141,14 +162,35 @@ export function loadState(contractId: string): WorkspaceState {
       return createDefaultState(contractId);
     }
 
-    return {
+    let backfilled = false;
+    const cards: StoredCard[] = Array.isArray(parsed.cards)
+      ? parsed.cards.map((rawCard) => {
+          const card = rawCard as Partial<StoredCard>;
+          if (!card.apiKey || typeof card.apiKey !== "string") {
+            backfilled = true;
+            return {
+              ...(card as StoredCard),
+              apiKey: generateCardApiKey(),
+            };
+          }
+          return card as StoredCard;
+        })
+      : [];
+
+    const loaded: WorkspaceState = {
       initialized: Boolean(parsed.initialized),
       contractId,
       bootstrappedAt: parsed.bootstrappedAt,
-      cards: Array.isArray(parsed.cards) ? parsed.cards : [],
+      cards,
       escrows: Array.isArray(parsed.escrows) ? parsed.escrows : [],
       ledger: Array.isArray(parsed.ledger) ? parsed.ledger : [],
     };
+
+    if (backfilled) {
+      saveState(loaded);
+    }
+
+    return loaded;
   } catch {
     return createDefaultState(contractId);
   }
