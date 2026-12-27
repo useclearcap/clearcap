@@ -3,7 +3,7 @@ services:
     name: clearcap-api
     runtime: node
     plan: free
-    buildCommand: npm install && npm run build:server
+    buildCommand: npm install --include=dev && npm run build:server
     startCommand: npm run start
     healthCheckPath: /health
     envVars:
@@ -21,3 +21,4 @@ services:
         value: CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC
       - key: CORS_ORIGIN
         value: "*"
+
