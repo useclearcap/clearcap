@@ -1,20 +1,33 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import {
+  Check,
   CreditCard,
   ExternalLink,
   FileSpreadsheet,
   Loader2,
+  Pencil,
+  Plus,
   RefreshCw,
   RotateCcw,
   Scale,
   ShieldCheck,
+  Wallet,
   X,
 } from "lucide-react";
 import {
   bootstrapWorkspace,
+  createFreshBrowserWorkspace,
   fetchState,
+  fetchStateWithWakeRetry,
+  getActiveWorkspaceId,
+  getConnectedWalletFromWorkspaceId,
+  renameWorkspace,
   resetWorkspace,
+  returnToBrowserWorkspace,
+  shortAddress,
   stellarExpertContractUrl,
+  switchToWalletWorkspace,
+  type WakeStatus,
 } from "./api";
 import { CardsTreasuryTab } from "./components/CardsTreasuryTab";
 import { ClearcapLogo } from "./components/ClearcapLogo";
@@ -24,6 +37,7 @@ import { ReceiptsLedgerTab } from "./components/ReceiptsLedgerTab";
 import { WalletBar, type ToastAction } from "./components/WalletBar";
 import { WelcomeScreen } from "./components/WelcomeScreen";
 import type { WorkspaceStateResponse } from "./types";
+import { connectVarialWallet } from "./wallet";
 
 type TabId = "cards" | "charge" | "escrow" | "ledger";
 
@@ -34,14 +48,30 @@ interface ToastState {
 }
 
 export function App() {
+  const [workspaceId, setWorkspaceId] = useState<string>(() =>
+    getActiveWorkspaceId(),
+  );
   const [state, setState] = useState<WorkspaceStateResponse | null>(null);
   const [loading, setLoading] = useState(true);
+  const [wakeStatus, setWakeStatus] = useState<WakeStatus | null>(null);
+  const [retryNonce, setRetryNonce] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
   const [bootstrapping, setBootstrapping] = useState(false);
+  const [connectingWallet, setConnectingWallet] = useState(false);
+  const [switchingWorkspace, setSwitchingWorkspace] = useState(false);
   const [showResetModal, setShowResetModal] = useState(false);
   const [resetting, setResetting] = useState(false);
   const [activeTab, setActiveTab] = useState<TabId>("cards");
   const [toast, setToast] = useState<ToastState | null>(null);
+
+  // Inline company rename state in sidebar
+  const [editingCompany, setEditingCompany] = useState(false);
+  const [companyDraft, setCompanyDraft] = useState("");
+  const [savingCompany, setSavingCompany] = useState(false);
+
+  const connectedWalletAddress =
+    getConnectedWalletFromWorkspaceId(workspaceId) ??
+    (state?.identityType === "wallet" ? state.walletAddress : null);
 
   const notify = useCallback(
     (kind: "success" | "error", message: string, action?: ToastAction) => {
@@ -56,40 +86,78 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
-  const loadWorkspace = useCallback(
-    async (silent = false) => {
-      if (!silent) setLoading(true);
-      else setRefreshing(true);
-      try {
-        const data = await fetchState();
-        setState(data);
-      } catch (err) {
-        notify(
-          "error",
-          err instanceof Error
-            ? `Cannot reach Clearcap server: ${err.message}`
-            : "Cannot reach Clearcap server.",
-        );
-      } finally {
-        setLoading(false);
-        setRefreshing(false);
-      }
-    },
-    [notify],
-  );
-
+  // Resilient initial load with Render free-tier cold-start armor
   useEffect(() => {
-    void loadWorkspace(false);
-  }, [loadWorkspace]);
+    const controller = new AbortController();
+    let mounted = true;
 
-  async function handleBootstrap() {
+    setLoading(true);
+    setWakeStatus(null);
+
+    void (async () => {
+      try {
+        const data = await fetchStateWithWakeRetry({
+          signal: controller.signal,
+          maxWaitMs: 60_000,
+          slowThresholdMs: 3_000,
+          onWakeStatus: (status) => {
+            if (mounted && !controller.signal.aborted) {
+              setWakeStatus(status);
+            }
+          },
+        });
+        if (!mounted || controller.signal.aborted || !data) {
+          return;
+        }
+        setState(data);
+        setWakeStatus(null);
+      } catch {
+        // Handled calmly by the unavailable fallback card — never flash a raw Failed to fetch toast
+        if (mounted && !controller.signal.aborted) {
+          setWakeStatus(null);
+        }
+      } finally {
+        if (mounted && !controller.signal.aborted) {
+          setLoading(false);
+        }
+      }
+    })();
+
+    return () => {
+      mounted = false;
+      controller.abort();
+    };
+  }, [retryNonce]);
+
+  const refreshWorkspace = useCallback(async () => {
+    setRefreshing(true);
+    try {
+      const data = await fetchState();
+      setState(data);
+    } catch (err) {
+      notify(
+        "error",
+        err instanceof Error
+          ? `Cannot sync workspace: ${err.message}`
+          : "Cannot sync workspace right now.",
+      );
+    } finally {
+      setRefreshing(false);
+    }
+  }, [notify]);
+
+  async function handleBootstrap(companyName: string) {
     setBootstrapping(true);
     try {
-      const res = await bootstrapWorkspace();
+      const res = await bootstrapWorkspace({
+        companyName,
+        walletAddress: connectedWalletAddress ?? undefined,
+      });
       setState(res.state);
+      setActiveTab("cards");
       notify(
         "success",
-        'Workspace funded with 25.00 XLM and starter card "Operations AI Agent" issued.',
+        `"${res.state.companyName}" treasury funded with 25.00 XLM and starter card "Operations AI Agent" issued.`,
       );
     } catch (err) {
       notify(
@@ -103,16 +171,192 @@ export function App() {
     }
   }
 
-  async function handleResetSandbox() {
+  async function handleConnectWalletFromWelcome(companyName: string) {
+    setConnectingWallet(true);
+    try {
+      const result = await connectVarialWallet();
+      if (!result.ok) {
+        notify("error", result.message, result.action);
+        return;
+      }
+
+      const nextWsId = switchToWalletWorkspace(result.address);
+      setWorkspaceId(nextWsId);
+
+      const loaded = await fetchState();
+      if (loaded.initialized) {
+        setState(loaded);
+        setActiveTab("cards");
+        notify(
+          "success",
+          `Loaded wallet workspace "${loaded.companyName}" (${shortAddress(result.address)}).`,
+        );
+        return;
+      }
+
+      setState({ ...loaded, companyName });
+      setConnectingWallet(false);
+      setBootstrapping(true);
+      try {
+        const res = await bootstrapWorkspace({
+          companyName,
+          walletAddress: result.address,
+        });
+        setState(res.state);
+        setActiveTab("cards");
+        notify(
+          "success",
+          `Linked ${shortAddress(result.address)} and launched "${res.state.companyName}" with 25.00 XLM.`,
+        );
+      } finally {
+        setBootstrapping(false);
+      }
+    } catch (err) {
+      notify(
+        "error",
+        err instanceof Error
+          ? err.message
+          : "Could not load wallet workspace.",
+      );
+    } finally {
+      setConnectingWallet(false);
+    }
+  }
+
+  async function handleConnectWalletFromBar() {
+    setConnectingWallet(true);
+    try {
+      const result = await connectVarialWallet();
+      if (!result.ok) {
+        notify("error", result.message, result.action);
+        return;
+      }
+
+      const nextWsId = switchToWalletWorkspace(result.address);
+      setWorkspaceId(nextWsId);
+      setEditingCompany(false);
+
+      const loaded = await fetchState();
+      setState(loaded);
+      setActiveTab("cards");
+
+      if (loaded.initialized) {
+        notify(
+          "success",
+          `Switched to wallet workspace "${loaded.companyName}" (${shortAddress(result.address)}).`,
+        );
+      } else {
+        notify(
+          "success",
+          `Connected ${shortAddress(result.address)}. Name your wallet-linked treasury and launch in 1 click.`,
+        );
+      }
+    } catch (err) {
+      notify(
+        "error",
+        err instanceof Error
+          ? err.message
+          : "Failed to switch to wallet workspace.",
+      );
+    } finally {
+      setConnectingWallet(false);
+    }
+  }
+
+  async function handleDisconnectWallet() {
+    setSwitchingWorkspace(true);
+    try {
+      const browserWsId = returnToBrowserWorkspace();
+      setWorkspaceId(browserWsId);
+      setEditingCompany(false);
+
+      const loaded = await fetchState();
+      setState(loaded);
+      setActiveTab("cards");
+      notify(
+        "success",
+        loaded.initialized
+          ? `Disconnected wallet. Returned to "${loaded.companyName}" browser workspace.`
+          : "Disconnected wallet. Returned to browser workspace.",
+      );
+    } catch (err) {
+      notify(
+        "error",
+        err instanceof Error
+          ? err.message
+          : "Failed to switch back to browser workspace.",
+      );
+    } finally {
+      setSwitchingWorkspace(false);
+    }
+  }
+
+  async function handleNewWorkspace() {
+    setSwitchingWorkspace(true);
+    try {
+      const freshWsId = createFreshBrowserWorkspace();
+      setWorkspaceId(freshWsId);
+      setEditingCompany(false);
+
+      const loaded = await fetchState();
+      setState(loaded);
+      setActiveTab("cards");
+      notify(
+        "success",
+        "Opened a fresh isolated workspace. Previous sessions remain completely intact.",
+      );
+    } catch (err) {
+      notify(
+        "error",
+        err instanceof Error
+          ? err.message
+          : "Could not start a new workspace.",
+      );
+    } finally {
+      setSwitchingWorkspace(false);
+    }
+  }
+
+  function startRenameCompany() {
+    if (!state) return;
+    setCompanyDraft(state.companyName);
+    setEditingCompany(true);
+  }
+
+  async function handleRenameSubmit(e: FormEvent) {
+    e.preventDefault();
+    const trimmed = companyDraft.trim();
+    if (!trimmed) {
+      notify("error", "Company name cannot be empty.");
+      return;
+    }
+    setSavingCompany(true);
+    try {
+      const res = await renameWorkspace(trimmed);
+      setState(res.state);
+      setEditingCompany(false);
+      notify("success", `Renamed workspace to "${res.companyName}".`);
+    } catch (err) {
+      notify(
+        "error",
+        err instanceof Error ? err.message : "Failed to rename workspace.",
+      );
+    } finally {
+      setSavingCompany(false);
+    }
+  }
+
+  async function handleResetWorkspace() {
     setResetting(true);
     try {
       const res = await resetWorkspace();
       setState(res.state);
       setShowResetModal(false);
+      setEditingCompany(false);
       setActiveTab("cards");
       notify(
         "success",
-        "Sandbox reset. Launch a fresh funded Testnet workspace whenever you are ready.",
+        "Workspace reset cleanly. Launch a fresh funded Testnet treasury whenever you are ready.",
       );
     } catch (err) {
       notify(
@@ -124,7 +368,54 @@ export function App() {
     }
   }
 
+  // Calm editorial Cold-Start Armor & initial connecting state
   if (loading && !state) {
+    if (wakeStatus?.waking) {
+      const elapsedSec = Math.max(1, Math.round(wakeStatus.elapsedMs / 1000));
+      return (
+        <div className="welcome-wrap">
+          <div className="wake-card" role="status" aria-live="polite">
+            <ClearcapLogo
+              size={34}
+              subtitle="Corporate Spend Control for AI Teams"
+            />
+
+            <h2 className="wake-title">
+              Waking Clearcap Treasury Engine on Stellar Testnet...
+            </h2>
+            <p className="wake-sub">
+              Starting up the live Soroban treasury &amp; x402 verification
+              service from idle sleep. Your isolated workspace will open
+              automatically.
+            </p>
+
+            <div
+              className="wake-progress-track"
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={wakeStatus.progress}
+            >
+              <div
+                className="wake-progress-fill"
+                style={{ width: `${wakeStatus.progress}%` }}
+              />
+            </div>
+
+            <div className="wake-meta tabular">
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+                <Loader2 size={13} className="spin" />
+                <span>Connecting to Stellar Testnet node</span>
+              </span>
+              <span>
+                Attempt #{wakeStatus.attempt} · {elapsedSec}s
+              </span>
+            </div>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="welcome-wrap">
         <div
@@ -146,15 +437,24 @@ export function App() {
   if (!state) {
     return (
       <div className="welcome-wrap">
-        <div className="welcome-card" style={{ maxWidth: 480, textAlign: "center" }}>
-          <h2 style={{ margin: "0 0 8px" }}>Clearcap Server Unavailable</h2>
-          <p style={{ margin: "0 0 20px", color: "#6E6A63", fontSize: 14 }}>
-            Start the Clearcap backend server on port 4000, then retry.
+        <div
+          className="welcome-card"
+          style={{ maxWidth: 480, textAlign: "center" }}
+        >
+          <div style={{ display: "flex", justifyContent: "center", marginBottom: 18 }}>
+            <ClearcapLogo size={34} showWordmark />
+          </div>
+          <h2 style={{ margin: "0 0 8px", fontSize: 20 }}>
+            Clearcap Treasury Engine Unavailable
+          </h2>
+          <p style={{ margin: "0 0 22px", color: "#6E6A63", fontSize: 14 }}>
+            The backend node did not respond yet. If it is still waking from
+            sleep or running locally on port 4000, click below to reconnect.
           </p>
           <button
             type="button"
             className="btn btn-primary"
-            onClick={() => void loadWorkspace(false)}
+            onClick={() => setRetryNonce((n) => n + 1)}
           >
             <RefreshCw size={15} />
             <span>Retry Connection</span>
@@ -169,8 +469,13 @@ export function App() {
       <>
         <WelcomeScreen
           contractId={state.contractId}
+          defaultCompanyName={state.companyName}
+          linkedWalletAddress={connectedWalletAddress}
           bootstrapping={bootstrapping}
+          connectingWallet={connectingWallet}
           onBootstrap={handleBootstrap}
+          onConnectWallet={handleConnectWalletFromWelcome}
+          onSwitchToBrowserWorkspace={handleDisconnectWallet}
         />
         {toast && (
           <div className={`toast ${toast.kind}`} role="status">
@@ -201,6 +506,9 @@ export function App() {
       </>
     );
   }
+
+  const isWalletLinked =
+    state.identityType === "wallet" || Boolean(connectedWalletAddress);
 
   return (
     <div className="app-shell">
@@ -261,16 +569,127 @@ export function App() {
         </nav>
 
         <div className="sidebar-footer">
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            disabled={refreshing}
-            onClick={() => void loadWorkspace(true)}
-            style={{ width: "100%" }}
-          >
-            <RefreshCw size={13} className={refreshing ? "spin" : ""} />
-            <span>{refreshing ? "Syncing Balances..." : "Sync On-Chain"}</span>
-          </button>
+          {/* Active Workspace Identity & Multi-Tenant Switcher */}
+          <div className="workspace-identity-card">
+            {editingCompany ? (
+              <form
+                className="workspace-rename-form"
+                onSubmit={handleRenameSubmit}
+              >
+                <input
+                  type="text"
+                  className="input workspace-rename-input"
+                  value={companyDraft}
+                  onChange={(e) => setCompanyDraft(e.target.value)}
+                  maxLength={64}
+                  aria-label="Company name"
+                  disabled={savingCompany}
+                  autoFocus
+                />
+                <div style={{ display: "flex", gap: 4 }}>
+                  <button
+                    type="submit"
+                    className="workspace-icon-btn"
+                    disabled={savingCompany}
+                    aria-label="Save company name"
+                    title="Save"
+                  >
+                    {savingCompany ? (
+                      <Loader2 size={13} className="spin" />
+                    ) : (
+                      <Check size={13} color="#2E6F40" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    className="workspace-icon-btn"
+                    disabled={savingCompany}
+                    onClick={() => setEditingCompany(false)}
+                    aria-label="Cancel rename"
+                    title="Cancel"
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              </form>
+            ) : (
+              <div className="workspace-identity-header">
+                <div
+                  className="workspace-name"
+                  title={state.companyName}
+                >
+                  {state.companyName}
+                </div>
+                <button
+                  type="button"
+                  className="workspace-icon-btn"
+                  onClick={startRenameCompany}
+                  aria-label="Rename company workspace"
+                  title="Rename workspace"
+                >
+                  <Pencil size={12} />
+                </button>
+              </div>
+            )}
+
+            <div className="workspace-meta-row">
+              {isWalletLinked ? (
+                <span className="workspace-status-pill wallet">
+                  <Wallet size={11} />
+                  <span>Wallet Linked</span>
+                </span>
+              ) : (
+                <span className="workspace-status-pill">
+                  <span className="contract-pill-dot" />
+                  <span>Active Workspace</span>
+                </span>
+              )}
+              <span className="mono workspace-id-tag" title={state.workspaceId}>
+                {isWalletLinked && connectedWalletAddress
+                  ? shortAddress(connectedWalletAddress)
+                  : state.workspaceId.slice(0, 10)}
+              </span>
+            </div>
+
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={switchingWorkspace || connectingWallet}
+              onClick={() => void handleNewWorkspace()}
+              style={{ width: "100%", marginTop: 8 }}
+            >
+              {switchingWorkspace ? (
+                <Loader2 size={13} className="spin" />
+              ) : (
+                <Plus size={13} />
+              )}
+              <span>New Workspace</span>
+            </button>
+          </div>
+
+          <div className="sidebar-action-row">
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              disabled={refreshing}
+              onClick={() => void refreshWorkspace()}
+              style={{ flex: 1 }}
+            >
+              <RefreshCw size={12} className={refreshing ? "spin" : ""} />
+              <span>{refreshing ? "Syncing..." : "Sync"}</span>
+            </button>
+
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => setShowResetModal(true)}
+              style={{ flex: 1, color: "#6E6A63" }}
+              title="Reset only this workspace"
+            >
+              <RotateCcw size={12} />
+              <span>Reset</span>
+            </button>
+          </div>
 
           <a
             href={stellarExpertContractUrl(state.contractId)}
@@ -284,28 +703,19 @@ export function App() {
             </span>
             <ExternalLink size={12} />
           </a>
-
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            onClick={() => setShowResetModal(true)}
-            style={{
-              width: "100%",
-              color: "#6E6A63",
-              fontSize: 12,
-            }}
-          >
-            <RotateCcw size={12} />
-            <span>Reset Sandbox</span>
-          </button>
         </div>
       </aside>
 
       <main className="main-area">
         <WalletBar
+          companyName={state.companyName}
           treasuryBalanceXlm={state.kpis.treasuryBalanceXlm}
           ownerAddress={state.ownerAddress}
-          onNotify={notify}
+          connectedWalletAddress={connectedWalletAddress}
+          connectingWallet={connectingWallet}
+          switchingWorkspace={switchingWorkspace}
+          onConnectWallet={handleConnectWalletFromBar}
+          onDisconnectWallet={handleDisconnectWallet}
         />
 
         {activeTab === "cards" && (
@@ -337,12 +747,12 @@ export function App() {
           className="modal-backdrop"
           role="dialog"
           aria-modal="true"
-          aria-labelledby="reset-sandbox-modal-title"
+          aria-labelledby="reset-workspace-modal-title"
         >
           <div className="modal-card" style={{ maxWidth: 440 }}>
             <div className="modal-header">
-              <h2 id="reset-sandbox-modal-title" className="modal-title">
-                Reset Testnet Sandbox?
+              <h2 id="reset-workspace-modal-title" className="modal-title">
+                Reset Current Workspace?
               </h2>
               <button
                 type="button"
@@ -355,9 +765,13 @@ export function App() {
             </div>
             <div className="modal-body">
               <p style={{ margin: 0, fontSize: 14, color: "#6E6A63" }}>
-                This clears local workspace history and generates a fresh set of
-                Stellar Testnet accounts so you can run a clean demo from
-                scratch. Previously settled transactions remain permanently
+                This clears local history only for{" "}
+                <strong style={{ color: "#1A1918" }}>
+                  {state.companyName}
+                </strong>{" "}
+                and generates a fresh isolated Stellar Testnet treasury for this
+                workspace. Other workspaces and wallet sessions remain
+                completely unaffected, and settled transactions stay permanently
                 verifiable on Stellar Expert.
               </p>
             </div>
@@ -374,7 +788,7 @@ export function App() {
                 type="button"
                 className="btn btn-crimson"
                 disabled={resetting}
-                onClick={() => void handleResetSandbox()}
+                onClick={() => void handleResetWorkspace()}
               >
                 {resetting ? (
                   <>

@@ -15,7 +15,12 @@ import {
   scValToNative,
   xdr,
 } from "@stellar/stellar-sdk";
-import { REPO_ROOT, atomicWriteJson } from "./store.js";
+import {
+  DEFAULT_WORKSPACE_ID,
+  REPO_ROOT,
+  atomicWriteJson,
+  sanitizeWorkspaceId,
+} from "./store.js";
 
 // Load repo-root .env first (works regardless of cwd), then local fallback
 dotenv.config({ path: path.join(REPO_ROOT, ".env") });
@@ -102,6 +107,7 @@ interface KeyRecord {
 
 interface PersistedKeys {
   treasuryOwner: KeyRecord;
+  workspaceOwners: Record<string, KeyRecord>;
   vendors: Record<VendorId, KeyRecord>;
   subAgentWorker: KeyRecord;
   cardSpenders: Record<string, KeyRecord>;
@@ -213,8 +219,15 @@ function loadOrCreateKeys(): PersistedKeys {
         parsed.vendors?.marketdata?.secret &&
         parsed.vendors?.roguevendor?.secret
       ) {
+        const workspaceOwners: Record<string, KeyRecord> = {
+          ...(parsed.workspaceOwners ?? {}),
+        };
+        if (!workspaceOwners[DEFAULT_WORKSPACE_ID]) {
+          workspaceOwners[DEFAULT_WORKSPACE_ID] = parsed.treasuryOwner;
+        }
         cachedKeys = {
           treasuryOwner: parsed.treasuryOwner,
+          workspaceOwners,
           vendors: {
             cloudcompute: parsed.vendors.cloudcompute,
             marketdata: parsed.vendors.marketdata,
@@ -230,8 +243,12 @@ function loadOrCreateKeys(): PersistedKeys {
     }
   }
 
+  const defaultOwner = createKeyRecord();
   cachedKeys = {
-    treasuryOwner: createKeyRecord(),
+    treasuryOwner: defaultOwner,
+    workspaceOwners: {
+      [DEFAULT_WORKSPACE_ID]: defaultOwner,
+    },
     vendors: {
       cloudcompute: createKeyRecord(),
       marketdata: createKeyRecord(),
@@ -249,6 +266,46 @@ function saveKeys(keys: PersistedKeys): void {
   atomicWriteJson(KEYS_FILE_PATH, keys);
 }
 
+function getOrCreateWorkspaceOwnerRecord(
+  workspaceId = DEFAULT_WORKSPACE_ID,
+): KeyRecord {
+  const safeId = sanitizeWorkspaceId(workspaceId);
+  const keys = loadOrCreateKeys();
+
+  const existing = keys.workspaceOwners[safeId];
+  if (existing?.secret && existing?.publicKey) {
+    return existing;
+  }
+
+  if (safeId === DEFAULT_WORKSPACE_ID) {
+    keys.workspaceOwners[DEFAULT_WORKSPACE_ID] = keys.treasuryOwner;
+    saveKeys(keys);
+    return keys.treasuryOwner;
+  }
+
+  const fresh = createKeyRecord();
+  keys.workspaceOwners[safeId] = fresh;
+  saveKeys(keys);
+  return fresh;
+}
+
+export function resetWorkspaceKeys(
+  workspaceId = DEFAULT_WORKSPACE_ID,
+  cardIdsToRemove: number[] = [],
+): void {
+  const safeId = sanitizeWorkspaceId(workspaceId);
+  const keys = loadOrCreateKeys();
+  const freshOwner = createKeyRecord();
+  keys.workspaceOwners[safeId] = freshOwner;
+  if (safeId === DEFAULT_WORKSPACE_ID) {
+    keys.treasuryOwner = freshOwner;
+  }
+  for (const cardId of cardIdsToRemove) {
+    delete keys.cardSpenders[String(cardId)];
+  }
+  saveKeys(keys);
+}
+
 export function resetKeys(): void {
   cachedKeys = null;
   try {
@@ -260,8 +317,10 @@ export function resetKeys(): void {
   }
 }
 
-export function getOwnerPublicKey(): string {
-  return loadOrCreateKeys().treasuryOwner.publicKey;
+export function getOwnerPublicKey(
+  workspaceId = DEFAULT_WORKSPACE_ID,
+): string {
+  return getOrCreateWorkspaceOwnerRecord(workspaceId).publicKey;
 }
 
 export function getVendorsPublic(): VendorPublic[] {
@@ -359,21 +418,49 @@ export async function fundAccount(publicKey: string): Promise<boolean> {
     return false;
   }
 
-  const res = await fetch(
-    `${FRIENDBOT_URL}?addr=${encodeURIComponent(publicKey)}`,
-  );
+  let lastErr: Error | null = null;
+  for (let tryNum = 0; tryNum < 3; tryNum++) {
+    try {
+      const res = await fetch(
+        `${FRIENDBOT_URL}?addr=${encodeURIComponent(publicKey)}`,
+      );
 
-  if (!res.ok) {
-    const body = await res.text();
-    if (
-      body.includes("createAccountAlreadyExist") ||
-      body.includes("op_already_exists")
-    ) {
-      return false;
+      if (res.ok) {
+        lastErr = null;
+        break;
+      }
+
+      const body = await res.text();
+      if (
+        body.includes("createAccountAlreadyExist") ||
+        body.includes("op_already_exists")
+      ) {
+        return false;
+      }
+
+      lastErr = new Error(
+        `Friendbot funding failed for ${publicKey} (${res.status}): ${body}`,
+      );
+      if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+        throw lastErr;
+      }
+    } catch (err) {
+      if (err === lastErr) {
+        throw err;
+      }
+      lastErr =
+        err instanceof Error
+          ? err
+          : new Error(`Friendbot network error for ${publicKey}`);
     }
-    throw new Error(
-      `Friendbot funding failed for ${publicKey} (${res.status}): ${body}`,
-    );
+
+    if (tryNum < 2) {
+      await sleep(1500 * (tryNum + 1));
+    }
+  }
+
+  if (lastErr) {
+    throw lastErr;
   }
 
   // Wait briefly until Soroban RPC sees the newly created account
@@ -389,10 +476,13 @@ export async function fundAccount(publicKey: string): Promise<boolean> {
   return true;
 }
 
-export async function fundCoreAccounts(): Promise<void> {
+export async function fundCoreAccounts(
+  workspaceId = DEFAULT_WORKSPACE_ID,
+): Promise<void> {
   const keys = loadOrCreateKeys();
+  const ownerPub = getOwnerPublicKey(workspaceId);
   const addresses = [
-    keys.treasuryOwner.publicKey,
+    ownerPub,
     keys.vendors.cloudcompute.publicKey,
     keys.vendors.marketdata.publicKey,
     keys.vendors.roguevendor.publicKey,
@@ -532,9 +622,10 @@ export async function verifySettledTransaction(
 
 export async function depositTreasury(
   amountXlm: number,
+  workspaceId = DEFAULT_WORKSPACE_ID,
 ): Promise<{ txHash: string; amountXlm: number }> {
-  const keys = loadOrCreateKeys();
-  const ownerKp = Keypair.fromSecret(keys.treasuryOwner.secret);
+  const ownerRecord = getOrCreateWorkspaceOwnerRecord(workspaceId);
+  const ownerKp = Keypair.fromSecret(ownerRecord.secret);
   const amountStroops = xlmToStroops(amountXlm);
 
   const { txHash } = await invokeContractWrite<void>(
@@ -552,9 +643,10 @@ export async function depositTreasury(
 
 export async function withdrawTreasury(
   amountXlm: number,
+  workspaceId = DEFAULT_WORKSPACE_ID,
 ): Promise<{ txHash: string; amountXlm: number }> {
-  const keys = loadOrCreateKeys();
-  const ownerKp = Keypair.fromSecret(keys.treasuryOwner.secret);
+  const ownerRecord = getOrCreateWorkspaceOwnerRecord(workspaceId);
+  const ownerKp = Keypair.fromSecret(ownerRecord.secret);
   const amountStroops = xlmToStroops(amountXlm);
 
   const { txHash } = await invokeContractWrite<void>(
@@ -570,8 +662,10 @@ export async function withdrawTreasury(
   return { txHash, amountXlm };
 }
 
-export async function getTreasuryBalance(): Promise<number> {
-  const ownerPub = getOwnerPublicKey();
+export async function getTreasuryBalance(
+  workspaceId = DEFAULT_WORKSPACE_ID,
+): Promise<number> {
+  const ownerPub = getOwnerPublicKey(workspaceId);
   const stroops = await invokeContractRead<bigint | number>(
     "get_treasury_balance",
     [
@@ -601,9 +695,12 @@ export interface IssueCardResult {
   expiresAt: number;
 }
 
-export async function issueCard(input: IssueCardInput): Promise<IssueCardResult> {
-  const keys = loadOrCreateKeys();
-  const ownerKp = Keypair.fromSecret(keys.treasuryOwner.secret);
+export async function issueCard(
+  input: IssueCardInput,
+  workspaceId = DEFAULT_WORKSPACE_ID,
+): Promise<IssueCardResult> {
+  const ownerRecord = getOrCreateWorkspaceOwnerRecord(workspaceId);
+  const ownerKp = Keypair.fromSecret(ownerRecord.secret);
 
   // Create and fund a dedicated independent Stellar account for this spend card
   const spenderRecord = createKeyRecord();
@@ -638,6 +735,7 @@ export async function issueCard(input: IssueCardInput): Promise<IssueCardResult>
   );
 
   const cardId = Number(value);
+  const keys = loadOrCreateKeys();
   keys.cardSpenders[String(cardId)] = spenderRecord;
   saveKeys(keys);
 
@@ -652,9 +750,10 @@ export async function issueCard(input: IssueCardInput): Promise<IssueCardResult>
 export async function setCardFrozen(
   cardId: number,
   frozen: boolean,
+  workspaceId = DEFAULT_WORKSPACE_ID,
 ): Promise<{ txHash: string }> {
-  const keys = loadOrCreateKeys();
-  const ownerKp = Keypair.fromSecret(keys.treasuryOwner.secret);
+  const ownerRecord = getOrCreateWorkspaceOwnerRecord(workspaceId);
+  const ownerKp = Keypair.fromSecret(ownerRecord.secret);
 
   const { txHash } = await invokeContractWrite<void>(
     ownerKp,
@@ -679,9 +778,10 @@ export interface UpdateCardPolicyInput {
 
 export async function updateCardPolicy(
   input: UpdateCardPolicyInput,
+  workspaceId = DEFAULT_WORKSPACE_ID,
 ): Promise<{ txHash: string; expiresAt: number }> {
-  const keys = loadOrCreateKeys();
-  const ownerKp = Keypair.fromSecret(keys.treasuryOwner.secret);
+  const ownerRecord = getOrCreateWorkspaceOwnerRecord(workspaceId);
+  const ownerKp = Keypair.fromSecret(ownerRecord.secret);
 
   const perTxStroops = xlmToStroops(input.perTxLimitXlm);
   const dailyStroops = xlmToStroops(input.dailyLimitXlm);
@@ -920,9 +1020,10 @@ export async function submitTaskDeliverable(
 
 export async function approveTaskEscrow(
   escrowId: number,
+  workspaceId = DEFAULT_WORKSPACE_ID,
 ): Promise<{ txHash: string; receiptId: number }> {
-  const keys = loadOrCreateKeys();
-  const ownerKp = Keypair.fromSecret(keys.treasuryOwner.secret);
+  const ownerRecord = getOrCreateWorkspaceOwnerRecord(workspaceId);
+  const ownerKp = Keypair.fromSecret(ownerRecord.secret);
 
   const { txHash, value } = await invokeContractWrite<bigint | number>(
     ownerKp,
@@ -938,9 +1039,10 @@ export async function approveTaskEscrow(
 
 export async function disputeTaskEscrow(
   escrowId: number,
+  workspaceId = DEFAULT_WORKSPACE_ID,
 ): Promise<{ txHash: string }> {
-  const keys = loadOrCreateKeys();
-  const ownerKp = Keypair.fromSecret(keys.treasuryOwner.secret);
+  const ownerRecord = getOrCreateWorkspaceOwnerRecord(workspaceId);
+  const ownerKp = Keypair.fromSecret(ownerRecord.secret);
 
   const { txHash } = await invokeContractWrite<void>(
     ownerKp,

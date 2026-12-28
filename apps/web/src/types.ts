@@ -113,7 +113,14 @@ export interface KpiSummary {
   lockedEscrowXlm: number;
 }
 
+export type WorkspaceIdentityType = "workspace" | "wallet";
+
 export interface WorkspaceStateResponse {
+  workspaceId: string;
+  companyName: string;
+  identityType: WorkspaceIdentityType;
+  walletAddress: string | null;
+  createdAt: string;
   initialized: boolean;
   bootstrappedAt: string | null;
   contractId: string;

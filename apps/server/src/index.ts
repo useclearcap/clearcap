@@ -20,7 +20,7 @@ import {
   getVendorsPublic,
   getWorkerPublic,
   issueCard,
-  resetKeys,
+  resetWorkspaceKeys,
   setCardFrozen,
   submitTaskDeliverable,
   updateCardPolicy,
@@ -33,9 +33,13 @@ import {
   type VerificationTrace,
   appendLedgerEntry,
   ensureDataDir,
+  findCardByApiKey,
   generateCardApiKey,
+  inferWorkspaceIdentity,
   loadState,
   resetState,
+  sanitizeCompanyName,
+  sanitizeWorkspaceId,
   saveState,
 } from "./store.js";
 
@@ -51,6 +55,7 @@ const app = express();
 app.use(
   cors({
     origin: CORS_ORIGIN === "*" ? true : CORS_ORIGIN,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     exposedHeaders: ["PAYMENT-REQUIRED", "PAYMENT-RESPONSE"],
   }),
 );
@@ -59,6 +64,17 @@ app.use(express.json({ limit: "1mb" }));
 // -----------------------------------------------------------------------------
 // Helpers
 // -----------------------------------------------------------------------------
+
+function getRequestWorkspaceId(req: Request, allowQueryParam = false): string {
+  const headerVal = req.header("X-Clearcap-Workspace");
+  if (headerVal && headerVal.trim()) {
+    return sanitizeWorkspaceId(headerVal);
+  }
+  if (allowQueryParam && typeof req.query.workspace === "string") {
+    return sanitizeWorkspaceId(req.query.workspace);
+  }
+  return sanitizeWorkspaceId(undefined);
+}
 
 function formatError(err: unknown): string {
   if (err instanceof ContractCallError) {
@@ -136,9 +152,10 @@ function csvEscape(value: unknown): string {
   return str;
 }
 
-async function buildFullState() {
-  const state = loadState(CONTRACT_ID);
-  const ownerAddress = getOwnerPublicKey();
+async function buildFullState(workspaceId: string) {
+  const safeWorkspaceId = sanitizeWorkspaceId(workspaceId);
+  const state = loadState(CONTRACT_ID, safeWorkspaceId);
+  const ownerAddress = getOwnerPublicKey(safeWorkspaceId);
   const vendors = getVendorsPublic();
   const worker = getWorkerPublic();
 
@@ -148,7 +165,7 @@ async function buildFullState() {
   if (state.initialized) {
     const [walletBal, vaultBal] = await Promise.all([
       getNativeXlmBalance(ownerAddress).catch(() => 0),
-      getTreasuryBalance().catch(() => 0),
+      getTreasuryBalance(safeWorkspaceId).catch(() => 0),
     ]);
     ownerWalletXlm = walletBal;
     treasuryBalanceXlm = vaultBal;
@@ -211,6 +228,11 @@ async function buildFullState() {
   );
 
   return {
+    workspaceId: state.workspaceId,
+    companyName: state.companyName,
+    identityType: state.identityType,
+    walletAddress: state.walletAddress ?? null,
+    createdAt: state.createdAt,
     initialized: state.initialized,
     bootstrappedAt: state.bootstrappedAt ?? null,
     contractId: CONTRACT_ID,
@@ -369,10 +391,36 @@ app.post("/api/vendors/:vendorId/service", async (req: Request, res: Response) =
 // Workspace State & 1-Click Bootstrap
 // -----------------------------------------------------------------------------
 
-app.get("/api/state", async (_req: Request, res: Response) => {
+app.get("/api/state", async (req: Request, res: Response) => {
   try {
-    const payload = await buildFullState();
+    const workspaceId = getRequestWorkspaceId(req);
+    const payload = await buildFullState(workspaceId);
     res.json(payload);
+  } catch (err) {
+    res.status(500).json({ error: formatError(err) });
+  }
+});
+
+app.patch("/api/workspace", async (req: Request, res: Response) => {
+  try {
+    const workspaceId = getRequestWorkspaceId(req);
+    const rawName = req.body?.companyName;
+    if (typeof rawName !== "string" || !rawName.trim()) {
+      res.status(400).json({ error: "Company name is required." });
+      return;
+    }
+
+    const state = loadState(CONTRACT_ID, workspaceId);
+    state.companyName = sanitizeCompanyName(rawName, state.companyName);
+    saveState(state);
+
+    const fullState = await buildFullState(workspaceId);
+    res.json({
+      ok: true,
+      workspaceId: state.workspaceId,
+      companyName: state.companyName,
+      state: fullState,
+    });
   } catch (err) {
     res.status(500).json({ error: formatError(err) });
   }
@@ -380,31 +428,65 @@ app.get("/api/state", async (_req: Request, res: Response) => {
 
 app.post("/api/workspace/bootstrap", async (req: Request, res: Response) => {
   try {
+    const workspaceId = getRequestWorkspaceId(req);
     const force = Boolean(req.body?.force);
-    const state = loadState(CONTRACT_ID);
+    const requestedCompanyName =
+      typeof req.body?.companyName === "string"
+        ? req.body.companyName
+        : undefined;
+    const requestedWalletAddress =
+      typeof req.body?.walletAddress === "string"
+        ? req.body.walletAddress.trim()
+        : undefined;
+
+    const state = loadState(CONTRACT_ID, workspaceId);
 
     if (state.initialized && state.cards.length > 0 && !force) {
-      const current = await buildFullState();
+      const current = await buildFullState(workspaceId);
       res.json({ ok: true, alreadyInitialized: true, state: current });
       return;
     }
 
-    // Step 1: Fund treasury owner, 3 vendors, and sub-agent worker via Friendbot
-    await fundCoreAccounts();
+    const identity = inferWorkspaceIdentity(
+      workspaceId,
+      requestedWalletAddress || state.walletAddress,
+    );
+    const companyName = sanitizeCompanyName(
+      requestedCompanyName,
+      state.companyName,
+    );
 
-    // Step 2: Deposit 25 XLM into the live Soroban spend_vault treasury
-    const initialDepositXlm = 25;
-    const depositRes = await depositTreasury(initialDepositXlm);
+    // Step 1: Fund this workspace's dedicated treasury owner + shared vendors & worker via Friendbot
+    await fundCoreAccounts(workspaceId);
 
-    // Step 3: Issue 1 starter spend card with real allowlist (excludes Unverified Data Broker)
+    // Step 2: Ensure 25 XLM is funded in this workspace's isolated Soroban spend_vault treasury
+    const targetTreasuryXlm = 25;
+    const existingTreasuryXlm = await getTreasuryBalance(workspaceId).catch(
+      () => 0,
+    );
+    const depositAmountXlm =
+      existingTreasuryXlm >= targetTreasuryXlm
+        ? 0
+        : roundXlm(targetTreasuryXlm - existingTreasuryXlm);
+
+    let depositTxHash: string | null = null;
+    if (depositAmountXlm > 0) {
+      const depositRes = await depositTreasury(depositAmountXlm, workspaceId);
+      depositTxHash = depositRes.txHash;
+    }
+
+    // Step 3: Issue 1 starter spend card owned by this workspace's treasury with real allowlist
     const starterAllowedVendors = ["cloudcompute", "marketdata"];
-    const cardRes = await issueCard({
-      label: "Operations AI Agent",
-      perTxLimitXlm: 1,
-      dailyLimitXlm: 3,
-      allowedVendorIds: starterAllowedVendors,
-      expiresInDays: 30,
-    });
+    const cardRes = await issueCard(
+      {
+        label: "Operations AI Agent",
+        perTxLimitXlm: 1,
+        dailyLimitXlm: 3,
+        allowedVendorIds: starterAllowedVendors,
+        expiresInDays: 30,
+      },
+      workspaceId,
+    );
 
     const nowIso = new Date().toISOString();
     const starterCard: StoredCard = {
@@ -424,26 +506,40 @@ app.post("/api/workspace/bootstrap", async (req: Request, res: Response) => {
       createdAt: nowIso,
     };
 
+    state.workspaceId = workspaceId;
+    state.companyName = companyName;
+    state.identityType = identity.identityType;
+    if (identity.walletAddress) {
+      state.walletAddress = identity.walletAddress;
+    } else {
+      delete state.walletAddress;
+    }
     state.initialized = true;
     state.bootstrappedAt = nowIso;
-    state.cards = [starterCard, ...state.cards.filter((c) => c.id !== starterCard.id)];
+    state.cards = [
+      starterCard,
+      ...state.cards.filter((c) => c.id !== starterCard.id),
+    ];
     saveState(state);
 
-    appendLedgerEntry(state, {
-      type: "treasury_deposit",
-      status: "settled",
-      cardLabel: "Company Treasury",
-      vendorName: "Clearcap Treasury Vault",
-      amountXlm: initialDepositXlm,
-      memo: "Initial workspace treasury funding (25.00 XLM)",
-      txHash: depositRes.txHash,
-    });
+    if (depositTxHash && depositAmountXlm > 0) {
+      appendLedgerEntry(state, {
+        type: "treasury_deposit",
+        status: "settled",
+        cardLabel: "Company Treasury",
+        vendorName: "Clearcap Treasury Vault",
+        amountXlm: depositAmountXlm,
+        memo: `Initial workspace treasury funding (${depositAmountXlm.toFixed(2)} XLM)`,
+        txHash: depositTxHash,
+      });
+    }
 
-    const fullState = await buildFullState();
+    const fullState = await buildFullState(workspaceId);
     res.json({
       ok: true,
       bootstrapped: true,
-      depositTxHash: depositRes.txHash,
+      workspaceId,
+      depositTxHash,
       cardTxHash: cardRes.txHash,
       starterCardId: cardRes.cardId,
       state: fullState,
@@ -453,14 +549,20 @@ app.post("/api/workspace/bootstrap", async (req: Request, res: Response) => {
   }
 });
 
-app.post("/api/workspace/reset", async (_req: Request, res: Response) => {
+app.post("/api/workspace/reset", async (req: Request, res: Response) => {
   try {
-    resetKeys();
-    resetState(CONTRACT_ID);
-    const fullState = await buildFullState();
+    const workspaceId = getRequestWorkspaceId(req);
+    const existing = loadState(CONTRACT_ID, workspaceId);
+    const cardIdsToRemove = existing.cards.map((c) => c.id);
+
+    resetWorkspaceKeys(workspaceId, cardIdsToRemove);
+    resetState(CONTRACT_ID, workspaceId);
+
+    const fullState = await buildFullState(workspaceId);
     res.json({
       ok: true,
       reset: true,
+      workspaceId,
       state: fullState,
     });
   } catch (err) {
@@ -474,14 +576,15 @@ app.post("/api/workspace/reset", async (_req: Request, res: Response) => {
 
 app.post("/api/treasury/deposit", async (req: Request, res: Response) => {
   try {
+    const workspaceId = getRequestWorkspaceId(req);
     const amountXlm = Number(req.body?.amountXlm);
     if (!Number.isFinite(amountXlm) || amountXlm <= 0) {
       res.status(400).json({ error: "Please enter a positive XLM deposit amount." });
       return;
     }
 
-    const result = await depositTreasury(amountXlm);
-    const state = loadState(CONTRACT_ID);
+    const result = await depositTreasury(amountXlm, workspaceId);
+    const state = loadState(CONTRACT_ID, workspaceId);
     const entry = appendLedgerEntry(state, {
       type: "treasury_deposit",
       status: "settled",
@@ -492,7 +595,7 @@ app.post("/api/treasury/deposit", async (req: Request, res: Response) => {
       txHash: result.txHash,
     });
 
-    const fullState = await buildFullState();
+    const fullState = await buildFullState(workspaceId);
     res.json({
       ok: true,
       txHash: result.txHash,
@@ -506,14 +609,15 @@ app.post("/api/treasury/deposit", async (req: Request, res: Response) => {
 
 app.post("/api/treasury/withdraw", async (req: Request, res: Response) => {
   try {
+    const workspaceId = getRequestWorkspaceId(req);
     const amountXlm = Number(req.body?.amountXlm);
     if (!Number.isFinite(amountXlm) || amountXlm <= 0) {
       res.status(400).json({ error: "Please enter a positive XLM withdrawal amount." });
       return;
     }
 
-    const result = await withdrawTreasury(amountXlm);
-    const state = loadState(CONTRACT_ID);
+    const result = await withdrawTreasury(amountXlm, workspaceId);
+    const state = loadState(CONTRACT_ID, workspaceId);
     const entry = appendLedgerEntry(state, {
       type: "treasury_withdraw",
       status: "settled",
@@ -524,7 +628,7 @@ app.post("/api/treasury/withdraw", async (req: Request, res: Response) => {
       txHash: result.txHash,
     });
 
-    const fullState = await buildFullState();
+    const fullState = await buildFullState(workspaceId);
     res.json({
       ok: true,
       txHash: result.txHash,
@@ -542,6 +646,7 @@ app.post("/api/treasury/withdraw", async (req: Request, res: Response) => {
 
 app.post("/api/cards", async (req: Request, res: Response) => {
   try {
+    const workspaceId = getRequestWorkspaceId(req);
     const label = String(req.body?.label ?? "").trim();
     const perTxLimitXlm = Number(req.body?.perTxLimitXlm);
     const dailyLimitXlm = Number(req.body?.dailyLimitXlm);
@@ -565,15 +670,18 @@ app.post("/api/cards", async (req: Request, res: Response) => {
       return;
     }
 
-    const issued = await issueCard({
-      label,
-      perTxLimitXlm,
-      dailyLimitXlm,
-      allowedVendorIds,
-      expiresInDays,
-    });
+    const issued = await issueCard(
+      {
+        label,
+        perTxLimitXlm,
+        dailyLimitXlm,
+        allowedVendorIds,
+        expiresInDays,
+      },
+      workspaceId,
+    );
 
-    const state = loadState(CONTRACT_ID);
+    const state = loadState(CONTRACT_ID, workspaceId);
     const card: StoredCard = {
       id: issued.cardId,
       label,
@@ -594,7 +702,7 @@ app.post("/api/cards", async (req: Request, res: Response) => {
     state.cards.unshift(card);
     saveState(state);
 
-    const fullState = await buildFullState();
+    const fullState = await buildFullState(workspaceId);
     res.json({
       ok: true,
       card,
@@ -608,6 +716,7 @@ app.post("/api/cards", async (req: Request, res: Response) => {
 
 app.post("/api/cards/:id/freeze", async (req: Request, res: Response) => {
   try {
+    const workspaceId = getRequestWorkspaceId(req);
     const cardId = Number(req.params.id);
     const frozen = Boolean(req.body?.frozen);
     if (!Number.isInteger(cardId) || cardId <= 0) {
@@ -615,15 +724,21 @@ app.post("/api/cards/:id/freeze", async (req: Request, res: Response) => {
       return;
     }
 
-    const { txHash } = await setCardFrozen(cardId, frozen);
-    const state = loadState(CONTRACT_ID);
+    const existingState = loadState(CONTRACT_ID, workspaceId);
+    if (!existingState.cards.some((c) => c.id === cardId)) {
+      res.status(404).json({ error: `Spend Card #${cardId} not found in this workspace.` });
+      return;
+    }
+
+    const { txHash } = await setCardFrozen(cardId, frozen, workspaceId);
+    const state = loadState(CONTRACT_ID, workspaceId);
     const card = state.cards.find((c) => c.id === cardId);
     if (card) {
       card.frozen = frozen;
       saveState(state);
     }
 
-    const fullState = await buildFullState();
+    const fullState = await buildFullState(workspaceId);
     res.json({
       ok: true,
       cardId,
@@ -638,6 +753,7 @@ app.post("/api/cards/:id/freeze", async (req: Request, res: Response) => {
 
 app.put("/api/cards/:id/policy", async (req: Request, res: Response) => {
   try {
+    const workspaceId = getRequestWorkspaceId(req);
     const cardId = Number(req.params.id);
     const perTxLimitXlm = Number(req.body?.perTxLimitXlm);
     const dailyLimitXlm = Number(req.body?.dailyLimitXlm);
@@ -664,14 +780,14 @@ app.put("/api/cards/:id/policy", async (req: Request, res: Response) => {
       return;
     }
 
-    const state = loadState(CONTRACT_ID);
-    const card = state.cards.find((c) => c.id === cardId);
-    if (!card) {
-      res.status(404).json({ error: `Spend Card #${cardId} not found.` });
+    const existingState = loadState(CONTRACT_ID, workspaceId);
+    const existingCard = existingState.cards.find((c) => c.id === cardId);
+    if (!existingCard) {
+      res.status(404).json({ error: `Spend Card #${cardId} not found in this workspace.` });
       return;
     }
 
-    let nextExpiresAt = card.expiresAt;
+    let nextExpiresAt = existingCard.expiresAt;
     if (
       rawExpiresInDays !== undefined &&
       rawExpiresInDays !== null &&
@@ -685,24 +801,31 @@ app.put("/api/cards/:id/policy", async (req: Request, res: Response) => {
       }
     }
 
-    const { txHash, expiresAt } = await updateCardPolicy({
-      cardId,
-      perTxLimitXlm,
-      dailyLimitXlm,
-      allowedVendorIds,
-      expiresAt: nextExpiresAt,
-    });
+    const { txHash, expiresAt } = await updateCardPolicy(
+      {
+        cardId,
+        perTxLimitXlm,
+        dailyLimitXlm,
+        allowedVendorIds,
+        expiresAt: nextExpiresAt,
+      },
+      workspaceId,
+    );
 
-    card.perTxLimitXlm = roundXlm(perTxLimitXlm);
-    card.dailyLimitXlm = roundXlm(dailyLimitXlm);
-    card.allowedVendorIds = allowedVendorIds;
-    card.expiresAt = expiresAt;
-    saveState(state);
+    const state = loadState(CONTRACT_ID, workspaceId);
+    const card = state.cards.find((c) => c.id === cardId);
+    if (card) {
+      card.perTxLimitXlm = roundXlm(perTxLimitXlm);
+      card.dailyLimitXlm = roundXlm(dailyLimitXlm);
+      card.allowedVendorIds = allowedVendorIds;
+      card.expiresAt = expiresAt;
+      saveState(state);
+    }
 
-    const fullState = await buildFullState();
+    const fullState = await buildFullState(workspaceId);
     res.json({
       ok: true,
-      card,
+      card: card ?? existingCard,
       txHash,
       state: fullState,
     });
@@ -713,6 +836,7 @@ app.put("/api/cards/:id/policy", async (req: Request, res: Response) => {
 
 app.post("/api/cards/:id/charge", async (req: Request, res: Response) => {
   try {
+    const workspaceId = getRequestWorkspaceId(req);
     const cardId = Number(req.params.id);
     const vendorId = String(req.body?.vendorId ?? "").trim();
     const rawAmount = Number(req.body?.amountXlm);
@@ -736,9 +860,13 @@ app.post("/api/cards/:id/charge", async (req: Request, res: Response) => {
         ? req.body.memo.trim()
         : `${vendor.name} charge`;
 
-    const state = loadState(CONTRACT_ID);
-    const card = state.cards.find((c) => c.id === cardId);
-    const cardLabel = card?.label ?? `Card #${cardId}`;
+    const existingState = loadState(CONTRACT_ID, workspaceId);
+    const card = existingState.cards.find((c) => c.id === cardId);
+    if (!card) {
+      res.status(404).json({ error: `Spend Card #${cardId} not found in this workspace.` });
+      return;
+    }
+    const cardLabel = card.label;
 
     // Step 1: Call the live HTTP 402 vendor paywall without PAYMENT-SIGNATURE
     const vendorUrl = `http://127.0.0.1:${PORT}/api/vendors/${encodeURIComponent(vendor.id)}/service`;
@@ -796,7 +924,8 @@ app.post("/api/cards/:id/charge", async (req: Request, res: Response) => {
         reason: spendResult.blockedReason,
       };
 
-      const ledgerEntry = appendLedgerEntry(state, {
+      const freshState = loadState(CONTRACT_ID, workspaceId);
+      const ledgerEntry = appendLedgerEntry(freshState, {
         type: "blocked_fraud",
         status: "blocked",
         cardId,
@@ -811,7 +940,7 @@ app.post("/api/cards/:id/charge", async (req: Request, res: Response) => {
         verificationTrace,
       });
 
-      const fullState = await buildFullState();
+      const fullState = await buildFullState(workspaceId);
       res.status(200).json({
         ok: false,
         blocked: true,
@@ -871,7 +1000,8 @@ app.post("/api/cards/:id/charge", async (req: Request, res: Response) => {
       explorerUrl: `https://stellar.expert/explorer/testnet/tx/${spendResult.txHash}`,
     };
 
-    const ledgerEntry = appendLedgerEntry(state, {
+    const freshState = loadState(CONTRACT_ID, workspaceId);
+    const ledgerEntry = appendLedgerEntry(freshState, {
       type: "settled_spend",
       status: "settled",
       cardId,
@@ -885,7 +1015,7 @@ app.post("/api/cards/:id/charge", async (req: Request, res: Response) => {
       verificationTrace,
     });
 
-    const fullState = await buildFullState();
+    const fullState = await buildFullState(workspaceId);
     res.status(200).json({
       ok: true,
       blocked: false,
@@ -987,15 +1117,15 @@ app.post("/api/agent/fetch", async (req: Request, res: Response) => {
       return;
     }
 
-    const state = loadState(CONTRACT_ID);
-    const card = state.cards.find((c) => c.apiKey === apiKey);
-    if (!card) {
+    const match = findCardByApiKey(CONTRACT_ID, apiKey);
+    if (!match) {
       res.status(401).json({
         ok: false,
         error: "Invalid Clearcap card API key.",
       });
       return;
     }
+    const { workspaceId, card } = match;
 
     const rawTargetUrl = String(req.body?.targetUrl ?? "").trim();
     if (!rawTargetUrl) {
@@ -1107,7 +1237,8 @@ app.post("/api/agent/fetch", async (req: Request, res: Response) => {
         reason: spendResult.blockedReason,
       };
 
-      const ledgerEntry = appendLedgerEntry(state, {
+      const freshState = loadState(CONTRACT_ID, workspaceId);
+      const ledgerEntry = appendLedgerEntry(freshState, {
         type: "blocked_fraud",
         status: "blocked",
         cardId: card.id,
@@ -1122,7 +1253,7 @@ app.post("/api/agent/fetch", async (req: Request, res: Response) => {
         verificationTrace,
       });
 
-      const fullState = await buildFullState();
+      const fullState = await buildFullState(workspaceId);
       res.status(403).json({
         ok: false,
         blocked: true,
@@ -1171,7 +1302,8 @@ app.post("/api/agent/fetch", async (req: Request, res: Response) => {
       explorerUrl: `https://stellar.expert/explorer/testnet/tx/${spendResult.txHash}`,
     };
 
-    const ledgerEntry = appendLedgerEntry(state, {
+    const freshState = loadState(CONTRACT_ID, workspaceId);
+    const ledgerEntry = appendLedgerEntry(freshState, {
       type: "settled_spend",
       status: "settled",
       cardId: card.id,
@@ -1185,7 +1317,7 @@ app.post("/api/agent/fetch", async (req: Request, res: Response) => {
       verificationTrace,
     });
 
-    const fullState = await buildFullState();
+    const fullState = await buildFullState(workspaceId);
     res.status(200).json({
       ok: true,
       blocked: false,
@@ -1208,6 +1340,7 @@ app.post("/api/agent/fetch", async (req: Request, res: Response) => {
 
 app.post("/api/escrows", async (req: Request, res: Response) => {
   try {
+    const workspaceId = getRequestWorkspaceId(req);
     const cardId = Number(req.body?.cardId);
     const amountXlm = Number(req.body?.amountXlm);
     const taskDesc = String(req.body?.taskDesc ?? "").trim();
@@ -1225,15 +1358,20 @@ app.post("/api/escrows", async (req: Request, res: Response) => {
       return;
     }
 
-    const state = loadState(CONTRACT_ID);
-    const card = state.cards.find((c) => c.id === cardId);
-    const cardLabel = card?.label ?? `Card #${cardId}`;
+    const existingState = loadState(CONTRACT_ID, workspaceId);
+    const card = existingState.cards.find((c) => c.id === cardId);
+    if (!card) {
+      res.status(404).json({ error: `Spend Card #${cardId} not found in this workspace.` });
+      return;
+    }
+    const cardLabel = card.label;
     const worker = getWorkerPublic();
 
     const result = await createTaskEscrow(cardId, roundXlm(amountXlm), taskDesc);
 
     if (!result.ok) {
-      const ledgerEntry = appendLedgerEntry(state, {
+      const freshState = loadState(CONTRACT_ID, workspaceId);
+      const ledgerEntry = appendLedgerEntry(freshState, {
         type: "blocked_fraud",
         status: "blocked",
         cardId,
@@ -1246,7 +1384,7 @@ app.post("/api/escrows", async (req: Request, res: Response) => {
         blockedReason: result.blockedReason,
       });
 
-      const fullState = await buildFullState();
+      const fullState = await buildFullState(workspaceId);
       res.status(200).json({
         ok: false,
         blocked: true,
@@ -1273,10 +1411,11 @@ app.post("/api/escrows", async (req: Request, res: Response) => {
       fundedTxHash: result.txHash,
     };
 
-    state.escrows.unshift(escrow);
-    saveState(state);
+    const freshState = loadState(CONTRACT_ID, workspaceId);
+    freshState.escrows.unshift(escrow);
+    saveState(freshState);
 
-    const ledgerEntry = appendLedgerEntry(state, {
+    const ledgerEntry = appendLedgerEntry(freshState, {
       type: "escrow_funded",
       status: "locked",
       cardId,
@@ -1288,7 +1427,7 @@ app.post("/api/escrows", async (req: Request, res: Response) => {
       escrowId: escrow.id,
     });
 
-    const fullState = await buildFullState();
+    const fullState = await buildFullState(workspaceId);
     res.json({
       ok: true,
       blocked: false,
@@ -1304,35 +1443,40 @@ app.post("/api/escrows", async (req: Request, res: Response) => {
 
 app.post("/api/escrows/:id/deliver", async (req: Request, res: Response) => {
   try {
+    const workspaceId = getRequestWorkspaceId(req);
     const escrowId = Number(req.params.id);
     if (!Number.isInteger(escrowId) || escrowId <= 0) {
       res.status(400).json({ error: "Invalid escrow ID." });
       return;
     }
 
-    const state = loadState(CONTRACT_ID);
-    const escrow = state.escrows.find((e) => e.id === escrowId);
-    if (!escrow) {
-      res.status(404).json({ error: "Escrow not found." });
+    const existingState = loadState(CONTRACT_ID, workspaceId);
+    const existingEscrow = existingState.escrows.find((e) => e.id === escrowId);
+    if (!existingEscrow) {
+      res.status(404).json({ error: "Escrow not found in this workspace." });
       return;
     }
 
     const deliverable =
       typeof req.body?.deliverable === "string" && req.body.deliverable.trim()
         ? req.body.deliverable.trim()
-        : `Deliverable completed for "${escrow.taskDesc}" — verified analysis summary & structured data report attached.`;
+        : `Deliverable completed for "${existingEscrow.taskDesc}" — verified analysis summary & structured data report attached.`;
 
     const { txHash } = await submitTaskDeliverable(escrowId, deliverable);
 
-    escrow.deliverable = deliverable;
-    escrow.status = "Submitted";
-    escrow.deliverTxHash = txHash;
-    saveState(state);
+    const state = loadState(CONTRACT_ID, workspaceId);
+    const escrow = state.escrows.find((e) => e.id === escrowId);
+    if (escrow) {
+      escrow.deliverable = deliverable;
+      escrow.status = "Submitted";
+      escrow.deliverTxHash = txHash;
+      saveState(state);
+    }
 
-    const fullState = await buildFullState();
+    const fullState = await buildFullState(workspaceId);
     res.json({
       ok: true,
-      escrow,
+      escrow: escrow ?? existingEscrow,
       txHash,
       state: fullState,
     });
@@ -1343,21 +1487,24 @@ app.post("/api/escrows/:id/deliver", async (req: Request, res: Response) => {
 
 app.post("/api/escrows/:id/approve", async (req: Request, res: Response) => {
   try {
+    const workspaceId = getRequestWorkspaceId(req);
     const escrowId = Number(req.params.id);
     if (!Number.isInteger(escrowId) || escrowId <= 0) {
       res.status(400).json({ error: "Invalid escrow ID." });
       return;
     }
 
-    const state = loadState(CONTRACT_ID);
-    const escrow = state.escrows.find((e) => e.id === escrowId);
-    if (!escrow) {
-      res.status(404).json({ error: "Escrow not found." });
+    const existingState = loadState(CONTRACT_ID, workspaceId);
+    const existingEscrow = existingState.escrows.find((e) => e.id === escrowId);
+    if (!existingEscrow) {
+      res.status(404).json({ error: "Escrow not found in this workspace." });
       return;
     }
 
-    const { txHash, receiptId } = await approveTaskEscrow(escrowId);
+    const { txHash, receiptId } = await approveTaskEscrow(escrowId, workspaceId);
 
+    const state = loadState(CONTRACT_ID, workspaceId);
+    const escrow = state.escrows.find((e) => e.id === escrowId) ?? existingEscrow;
     escrow.status = "Released";
     escrow.settledTxHash = txHash;
     escrow.receiptId = receiptId;
@@ -1376,7 +1523,7 @@ app.post("/api/escrows/:id/approve", async (req: Request, res: Response) => {
       escrowId: escrow.id,
     });
 
-    const fullState = await buildFullState();
+    const fullState = await buildFullState(workspaceId);
     res.json({
       ok: true,
       escrow,
@@ -1392,21 +1539,24 @@ app.post("/api/escrows/:id/approve", async (req: Request, res: Response) => {
 
 app.post("/api/escrows/:id/dispute", async (req: Request, res: Response) => {
   try {
+    const workspaceId = getRequestWorkspaceId(req);
     const escrowId = Number(req.params.id);
     if (!Number.isInteger(escrowId) || escrowId <= 0) {
       res.status(400).json({ error: "Invalid escrow ID." });
       return;
     }
 
-    const state = loadState(CONTRACT_ID);
-    const escrow = state.escrows.find((e) => e.id === escrowId);
-    if (!escrow) {
-      res.status(404).json({ error: "Escrow not found." });
+    const existingState = loadState(CONTRACT_ID, workspaceId);
+    const existingEscrow = existingState.escrows.find((e) => e.id === escrowId);
+    if (!existingEscrow) {
+      res.status(404).json({ error: "Escrow not found in this workspace." });
       return;
     }
 
-    const { txHash } = await disputeTaskEscrow(escrowId);
+    const { txHash } = await disputeTaskEscrow(escrowId, workspaceId);
 
+    const state = loadState(CONTRACT_ID, workspaceId);
+    const escrow = state.escrows.find((e) => e.id === escrowId) ?? existingEscrow;
     escrow.status = "Refunded";
     escrow.settledTxHash = txHash;
     saveState(state);
@@ -1423,7 +1573,7 @@ app.post("/api/escrows/:id/dispute", async (req: Request, res: Response) => {
       escrowId: escrow.id,
     });
 
-    const fullState = await buildFullState();
+    const fullState = await buildFullState(workspaceId);
     res.json({
       ok: true,
       escrow,
@@ -1440,8 +1590,9 @@ app.post("/api/escrows/:id/dispute", async (req: Request, res: Response) => {
 // Accounting CSV Export
 // -----------------------------------------------------------------------------
 
-app.get("/api/ledger/export.csv", (_req: Request, res: Response) => {
-  const state = loadState(CONTRACT_ID);
+app.get("/api/ledger/export.csv", (req: Request, res: Response) => {
+  const workspaceId = getRequestWorkspaceId(req, true);
+  const state = loadState(CONTRACT_ID, workspaceId);
   const headers = [
     "Timestamp",
     "Event Type",

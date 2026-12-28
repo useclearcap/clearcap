@@ -12,12 +12,73 @@ const __dirname = path.dirname(__filename);
 
 export const REPO_ROOT = path.resolve(__dirname, "..", "..", "..");
 export const DATA_DIR = path.join(REPO_ROOT, "data");
-export const STATE_FILE_PATH = path.join(DATA_DIR, "clearcap-state.json");
+export const WORKSPACES_DIR = path.join(DATA_DIR, "workspaces");
+export const LEGACY_STATE_FILE_PATH = path.join(DATA_DIR, "clearcap-state.json");
+
+export const DEFAULT_WORKSPACE_ID = "default";
+export const DEFAULT_COMPANY_NAME = "Northstar AI Ops";
+
+export type WorkspaceIdentityType = "workspace" | "wallet";
 
 export function ensureDataDir(): void {
-  if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
+  if (!fs.existsSync(WORKSPACES_DIR)) {
+    fs.mkdirSync(WORKSPACES_DIR, { recursive: true });
   }
+}
+
+export function sanitizeWorkspaceId(raw?: string | null): string {
+  if (!raw || typeof raw !== "string") {
+    return DEFAULT_WORKSPACE_ID;
+  }
+  const cleaned = raw.trim().replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 80);
+  return cleaned || DEFAULT_WORKSPACE_ID;
+}
+
+export function sanitizeCompanyName(
+  raw?: string | null,
+  fallback = DEFAULT_COMPANY_NAME,
+): string {
+  if (!raw || typeof raw !== "string") {
+    return fallback;
+  }
+  const cleaned = raw.trim().replace(/\s+/g, " ").slice(0, 64);
+  return cleaned || fallback;
+}
+
+export function inferWorkspaceIdentity(
+  workspaceId: string,
+  explicitWalletAddress?: string | null,
+): { identityType: WorkspaceIdentityType; walletAddress?: string } {
+  const safeId = sanitizeWorkspaceId(workspaceId);
+  const trimmedWallet =
+    typeof explicitWalletAddress === "string"
+      ? explicitWalletAddress.trim()
+      : "";
+
+  if (safeId.startsWith("wallet_")) {
+    const suffix = safeId.slice("wallet_".length);
+    return {
+      identityType: "wallet",
+      walletAddress: trimmedWallet || suffix || undefined,
+    };
+  }
+
+  if (trimmedWallet) {
+    return {
+      identityType: "wallet",
+      walletAddress: trimmedWallet,
+    };
+  }
+
+  return {
+    identityType: "workspace",
+    walletAddress: undefined,
+  };
+}
+
+export function getWorkspaceFilePath(workspaceId: string): string {
+  const safeId = sanitizeWorkspaceId(workspaceId);
+  return path.join(WORKSPACES_DIR, `${safeId}.json`);
 }
 
 export type EscrowStatusName =
@@ -107,18 +168,37 @@ export interface LedgerEntry {
 }
 
 export interface WorkspaceState {
+  workspaceId: string;
+  companyName: string;
+  identityType: WorkspaceIdentityType;
+  walletAddress?: string;
   initialized: boolean;
   contractId: string;
   bootstrappedAt?: string;
+  createdAt: string;
   cards: StoredCard[];
   escrows: StoredEscrow[];
   ledger: LedgerEntry[];
 }
 
-export function createDefaultState(contractId: string): WorkspaceState {
+export function createDefaultState(
+  contractId: string,
+  workspaceId = DEFAULT_WORKSPACE_ID,
+  opts?: { companyName?: string; walletAddress?: string },
+): WorkspaceState {
+  const safeId = sanitizeWorkspaceId(workspaceId);
+  const { identityType, walletAddress } = inferWorkspaceIdentity(
+    safeId,
+    opts?.walletAddress,
+  );
   return {
+    workspaceId: safeId,
+    companyName: sanitizeCompanyName(opts?.companyName, DEFAULT_COMPANY_NAME),
+    identityType,
+    ...(walletAddress ? { walletAddress } : {}),
     initialized: false,
     contractId,
+    createdAt: new Date().toISOString(),
     cards: [],
     escrows: [],
     ledger: [],
@@ -148,70 +228,185 @@ export function atomicWriteJson(filePath: string, data: unknown): void {
   }
 }
 
-export function loadState(contractId: string): WorkspaceState {
-  if (!fs.existsSync(STATE_FILE_PATH)) {
-    return createDefaultState(contractId);
+function hydrateWorkspaceState(
+  raw: string,
+  contractId: string,
+  safeId: string,
+): { state: WorkspaceState; dirty: boolean } {
+  const parsed = JSON.parse(raw) as Partial<WorkspaceState>;
+
+  // If contract ID changed, reset workspace cache so IDs stay in sync with chain
+  if (parsed.contractId && parsed.contractId !== contractId) {
+    return {
+      state: createDefaultState(contractId, safeId, {
+        companyName: parsed.companyName,
+        walletAddress: parsed.walletAddress,
+      }),
+      dirty: false,
+    };
+  }
+
+  let dirty = false;
+  const cards: StoredCard[] = Array.isArray(parsed.cards)
+    ? parsed.cards.map((rawCard) => {
+        const card = rawCard as Partial<StoredCard>;
+        if (!card.apiKey || typeof card.apiKey !== "string") {
+          dirty = true;
+          return {
+            ...(card as StoredCard),
+            apiKey: generateCardApiKey(),
+          };
+        }
+        return card as StoredCard;
+      })
+    : [];
+
+  const inferred = inferWorkspaceIdentity(safeId, parsed.walletAddress);
+  const identityType: WorkspaceIdentityType =
+    parsed.identityType === "wallet" || inferred.identityType === "wallet"
+      ? "wallet"
+      : "workspace";
+  const walletAddress = parsed.walletAddress || inferred.walletAddress;
+
+  const loaded: WorkspaceState = {
+    workspaceId: safeId,
+    companyName: sanitizeCompanyName(parsed.companyName, DEFAULT_COMPANY_NAME),
+    identityType,
+    ...(walletAddress ? { walletAddress } : {}),
+    initialized: Boolean(parsed.initialized),
+    contractId,
+    bootstrappedAt: parsed.bootstrappedAt,
+    createdAt:
+      typeof parsed.createdAt === "string" && parsed.createdAt
+        ? parsed.createdAt
+        : parsed.bootstrappedAt ?? new Date().toISOString(),
+    cards,
+    escrows: Array.isArray(parsed.escrows) ? parsed.escrows : [],
+    ledger: Array.isArray(parsed.ledger) ? parsed.ledger : [],
+  };
+
+  return { state: loaded, dirty };
+}
+
+export function loadState(
+  contractId: string,
+  workspaceId = DEFAULT_WORKSPACE_ID,
+): WorkspaceState {
+  const safeId = sanitizeWorkspaceId(workspaceId);
+  const filePath = getWorkspaceFilePath(safeId);
+
+  let sourcePath: string | null = null;
+  let migratedLegacy = false;
+
+  if (fs.existsSync(filePath)) {
+    sourcePath = filePath;
+  } else if (
+    safeId === DEFAULT_WORKSPACE_ID &&
+    fs.existsSync(LEGACY_STATE_FILE_PATH)
+  ) {
+    sourcePath = LEGACY_STATE_FILE_PATH;
+    migratedLegacy = true;
+  }
+
+  if (!sourcePath) {
+    return createDefaultState(contractId, safeId);
   }
 
   try {
-    const raw = fs.readFileSync(STATE_FILE_PATH, "utf8");
-    const parsed = JSON.parse(raw) as Partial<WorkspaceState>;
-
-    // If contract ID changed, reset workspace cache so IDs stay in sync with chain
-    if (parsed.contractId && parsed.contractId !== contractId) {
-      return createDefaultState(contractId);
+    const raw = fs.readFileSync(sourcePath, "utf8");
+    const { state, dirty } = hydrateWorkspaceState(raw, contractId, safeId);
+    if (dirty || migratedLegacy) {
+      saveState(state);
     }
-
-    let backfilled = false;
-    const cards: StoredCard[] = Array.isArray(parsed.cards)
-      ? parsed.cards.map((rawCard) => {
-          const card = rawCard as Partial<StoredCard>;
-          if (!card.apiKey || typeof card.apiKey !== "string") {
-            backfilled = true;
-            return {
-              ...(card as StoredCard),
-              apiKey: generateCardApiKey(),
-            };
-          }
-          return card as StoredCard;
-        })
-      : [];
-
-    const loaded: WorkspaceState = {
-      initialized: Boolean(parsed.initialized),
-      contractId,
-      bootstrappedAt: parsed.bootstrappedAt,
-      cards,
-      escrows: Array.isArray(parsed.escrows) ? parsed.escrows : [],
-      ledger: Array.isArray(parsed.ledger) ? parsed.ledger : [],
-    };
-
-    if (backfilled) {
-      saveState(loaded);
-    }
-
-    return loaded;
+    return state;
   } catch {
-    return createDefaultState(contractId);
+    return createDefaultState(contractId, safeId);
   }
 }
 
 export function saveState(state: WorkspaceState): void {
-  atomicWriteJson(STATE_FILE_PATH, state);
+  const safeId = sanitizeWorkspaceId(state.workspaceId);
+  state.workspaceId = safeId;
+  atomicWriteJson(getWorkspaceFilePath(safeId), state);
 }
 
-export function resetState(contractId: string): WorkspaceState {
+export function resetState(
+  contractId: string,
+  workspaceId = DEFAULT_WORKSPACE_ID,
+): WorkspaceState {
   ensureDataDir();
+  const safeId = sanitizeWorkspaceId(workspaceId);
+  const filePath = getWorkspaceFilePath(safeId);
+
   try {
-    if (fs.existsSync(STATE_FILE_PATH)) {
-      fs.unlinkSync(STATE_FILE_PATH);
+    if (fs.existsSync(filePath)) {
+      fs.unlinkSync(filePath);
+    }
+    if (
+      safeId === DEFAULT_WORKSPACE_ID &&
+      fs.existsSync(LEGACY_STATE_FILE_PATH)
+    ) {
+      fs.unlinkSync(LEGACY_STATE_FILE_PATH);
     }
   } catch {
     // Fallback to overwriting with fresh state
   }
-  const fresh = createDefaultState(contractId);
+
+  const fresh = createDefaultState(contractId, safeId);
   saveState(fresh);
   return fresh;
+}
+
+export function findCardByApiKey(
+  contractId: string,
+  apiKey: string,
+): { workspaceId: string; state: WorkspaceState; card: StoredCard } | null {
+  const trimmedKey = apiKey.trim();
+  if (!trimmedKey) {
+    return null;
+  }
+
+  ensureDataDir();
+  const checkedIds = new Set<string>();
+
+  try {
+    const entries = fs.readdirSync(WORKSPACES_DIR, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".json")) {
+        continue;
+      }
+      const wsId = sanitizeWorkspaceId(entry.name.slice(0, -".json".length));
+      if (checkedIds.has(wsId)) {
+        continue;
+      }
+      checkedIds.add(wsId);
+
+      const state = loadState(contractId, wsId);
+      const card = state.cards.find((c) => c.apiKey === trimmedKey);
+      if (card) {
+        return { workspaceId: state.workspaceId, state, card };
+      }
+    }
+  } catch {
+    // Ignore scan errors and check legacy fallback below
+  }
+
+  if (
+    !checkedIds.has(DEFAULT_WORKSPACE_ID) &&
+    fs.existsSync(LEGACY_STATE_FILE_PATH)
+  ) {
+    const defaultState = loadState(contractId, DEFAULT_WORKSPACE_ID);
+    const card = defaultState.cards.find((c) => c.apiKey === trimmedKey);
+    if (card) {
+      return {
+        workspaceId: defaultState.workspaceId,
+        state: defaultState,
+        card,
+      };
+    }
+  }
+
+  return null;
 }
 
 export function appendLedgerEntry(

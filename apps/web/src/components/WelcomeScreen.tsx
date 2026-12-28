@@ -1,34 +1,53 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import {
   ArrowRight,
+  Building2,
   CheckCircle2,
   CreditCard,
   ExternalLink,
   Loader2,
   Scale,
   ShieldCheck,
+  Wallet,
 } from "lucide-react";
-import { stellarExpertContractUrl } from "../api";
+import { shortAddress, stellarExpertContractUrl } from "../api";
 import { ClearcapLogo } from "./ClearcapLogo";
 
 interface WelcomeScreenProps {
   contractId: string;
+  defaultCompanyName: string;
+  linkedWalletAddress: string | null;
   bootstrapping: boolean;
-  onBootstrap: () => Promise<void>;
+  connectingWallet: boolean;
+  onBootstrap: (companyName: string) => Promise<void>;
+  onConnectWallet: (companyName: string) => Promise<void>;
+  onSwitchToBrowserWorkspace: () => Promise<void>;
 }
 
 const BOOTSTRAP_STEPS = [
-  "Provisioning & funding company treasury, vendor, and sub-agent accounts on Stellar Testnet",
+  "Provisioning & funding an isolated company treasury account on Stellar Testnet",
   "Depositing 25.00 XLM into your live Clearcap Treasury Vault",
   'Issuing starter spend card "Operations AI Agent" with daily caps & approved vendor rules',
 ];
 
 export function WelcomeScreen({
   contractId,
+  defaultCompanyName,
+  linkedWalletAddress,
   bootstrapping,
+  connectingWallet,
   onBootstrap,
+  onConnectWallet,
+  onSwitchToBrowserWorkspace,
 }: WelcomeScreenProps) {
+  const [companyName, setCompanyName] = useState(
+    defaultCompanyName || "Northstar AI Ops",
+  );
   const [activeStep, setActiveStep] = useState(0);
+
+  useEffect(() => {
+    setCompanyName(defaultCompanyName || "Northstar AI Ops");
+  }, [defaultCompanyName, linkedWalletAddress]);
 
   useEffect(() => {
     if (!bootstrapping) {
@@ -42,6 +61,15 @@ export function WelcomeScreen({
       window.clearTimeout(t2);
     };
   }, [bootstrapping]);
+
+  const busy = bootstrapping || connectingWallet;
+
+  function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (busy) return;
+    const cleaned = companyName.trim() || "Northstar AI Ops";
+    void onBootstrap(cleaned);
+  }
 
   return (
     <div className="welcome-wrap">
@@ -73,14 +101,12 @@ export function WelcomeScreen({
         </div>
 
         <h1 className="welcome-headline">
-          Clearcap — Spend controls &amp; escrow protection for AI agents and
-          delegated work
+          Spend controls &amp; escrow protection for autonomous AI teams
         </h1>
         <p className="welcome-sub">
-          Issue policy-bound Spend Cards backed by a single company Treasury
-          Balance. Enforce per-transaction caps, rolling 24-hour limits,
-          approved vendor lists, 1-click freeze kill switches, and dispute
-          clawbacks on Stellar.
+          Launch an isolated company treasury backed by Stellar smart contracts.
+          Enforce per-transaction caps, rolling 24-hour budgets, approved vendor
+          lists, instant kill switches, and dispute clawbacks.
         </p>
 
         <div className="welcome-pillars">
@@ -109,25 +135,115 @@ export function WelcomeScreen({
           </div>
         </div>
 
-        <button
-          type="button"
-          className="btn btn-primary btn-lg"
-          onClick={onBootstrap}
-          disabled={bootstrapping}
-          style={{ width: "100%" }}
-        >
-          {bootstrapping ? (
+        <form className="onboarding-panel" onSubmit={handleSubmit}>
+          {linkedWalletAddress && (
+            <div className="wallet-linked-banner">
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <Wallet size={14} color="#2E6F40" />
+                <span>
+                  <strong>Wallet Linked</strong> ·{" "}
+                  <span className="mono">
+                    {shortAddress(linkedWalletAddress)}
+                  </span>
+                </span>
+              </div>
+              <button
+                type="button"
+                className="wallet-switch-link"
+                disabled={busy}
+                onClick={() => void onSwitchToBrowserWorkspace()}
+              >
+                Use browser workspace
+              </button>
+            </div>
+          )}
+
+          <div className="field-group" style={{ marginBottom: 16 }}>
+            <label
+              className="field-label"
+              htmlFor="welcome-company-name"
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+              }}
+            >
+              <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                <Building2 size={14} color="#6E6A63" />
+                <span>Company / Team Name</span>
+              </span>
+              <span
+                style={{
+                  fontSize: 11.5,
+                  fontWeight: 500,
+                  color: "#989289",
+                }}
+              >
+                Isolated multi-tenant workspace
+              </span>
+            </label>
+            <input
+              id="welcome-company-name"
+              type="text"
+              className="input onboarding-input"
+              maxLength={64}
+              value={companyName}
+              onChange={(e) => setCompanyName(e.target.value)}
+              placeholder="Northstar AI Ops"
+              disabled={busy}
+              required
+            />
+          </div>
+
+          <button
+            type="submit"
+            className="btn btn-primary btn-lg"
+            disabled={busy}
+            style={{ width: "100%" }}
+          >
+            {bootstrapping ? (
+              <>
+                <Loader2 size={18} className="spin" />
+                <span>Provisioning Company Treasury...</span>
+              </>
+            ) : (
+              <>
+                <span>Launch Company Treasury (25 XLM Testnet)</span>
+                <ArrowRight size={17} />
+              </>
+            )}
+          </button>
+
+          {!linkedWalletAddress && (
             <>
-              <Loader2 size={18} className="spin" />
-              <span>Setting Up Live Funded Workspace...</span>
-            </>
-          ) : (
-            <>
-              <span>Launch Funded Testnet Workspace (25 XLM)</span>
-              <ArrowRight size={17} />
+              <div className="onboarding-divider">
+                <span>or use Stellar wallet identity</span>
+              </div>
+
+              <button
+                type="button"
+                className="btn btn-secondary onboarding-wallet-btn"
+                disabled={busy}
+                onClick={() =>
+                  void onConnectWallet(companyName.trim() || "Northstar AI Ops")
+                }
+              >
+                {connectingWallet ? (
+                  <>
+                    <Loader2 size={15} className="spin" />
+                    <span>Connecting Varial / Freighter...</span>
+                  </>
+                ) : (
+                  <>
+                    <Wallet size={15} />
+                    <span>Connect Varial / Freighter Wallet</span>
+                  </>
+                )}
+              </button>
             </>
           )}
-        </button>
+        </form>
 
         {bootstrapping && (
           <div className="bootstrap-steps">

@@ -120,7 +120,7 @@ export function ReceiptsLedgerTab({ state }: ReceiptsLedgerTabProps) {
 
         <div className="header-actions">
           <a
-            href={getCsvExportUrl()}
+            href={getCsvExportUrl(state.workspaceId)}
             download="clearcap-audit-ledger.csv"
             className="btn btn-secondary"
           >

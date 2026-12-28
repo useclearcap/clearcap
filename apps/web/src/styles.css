@@ -197,6 +197,7 @@ body,
   position: sticky;
   top: 0;
   height: 100vh;
+  overflow-y: auto;
 }
 
 .brand-lockup {
@@ -1355,4 +1356,218 @@ body,
   font-size: 12.5px;
   color: inherit;
   text-decoration: underline;
+}
+
+/* Ramp/Mercury Company Onboarding Card */
+.onboarding-panel {
+  padding: 20px 22px;
+  border-radius: var(--radius-md);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-light);
+}
+
+.onboarding-input {
+  width: 100%;
+  padding: 11px 13px;
+  font-size: 14.5px;
+  font-weight: 500;
+  background: var(--bg-surface);
+}
+
+.onboarding-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin: 14px 0;
+  color: var(--ink-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.onboarding-divider::before,
+.onboarding-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border-light);
+}
+
+.onboarding-wallet-btn {
+  width: 100%;
+  padding: 10px 16px;
+  font-weight: 600;
+}
+
+.wallet-linked-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-sm);
+  background: var(--forest-soft);
+  border: 1px solid var(--forest-border);
+  color: var(--forest);
+  font-size: 12.5px;
+}
+
+.wallet-switch-link {
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.wallet-switch-link:hover:not(:disabled) {
+  color: var(--ink-primary);
+}
+
+/* Sidebar Identity Footer & Switcher */
+.workspace-identity-card {
+  padding: 11px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-light);
+}
+
+.workspace-identity-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.workspace-name {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--ink-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.workspace-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-muted);
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.workspace-icon-btn:hover:not(:disabled) {
+  background: var(--bg-surface);
+  border-color: var(--border-light);
+  color: var(--ink-primary);
+}
+
+.workspace-rename-form {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.workspace-rename-input {
+  width: 100%;
+  min-width: 0;
+  padding: 4px 8px;
+  font-size: 12.5px;
+}
+
+.workspace-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.workspace-status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.workspace-status-pill.wallet {
+  color: var(--forest);
+}
+
+.workspace-id-tag {
+  font-size: 10.5px;
+  color: var(--ink-muted);
+}
+
+.sidebar-action-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Render Cold-Start Armor Wakeup Screen */
+.wake-card {
+  width: 100%;
+  max-width: 500px;
+  padding: 36px 38px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-light);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-card);
+}
+
+.wake-title {
+  margin: 20px 0 8px;
+  font-family: "Instrument Serif", Georgia, serif;
+  font-size: 30px;
+  font-weight: 400;
+  line-height: 1.15;
+  letter-spacing: -0.01em;
+  color: var(--ink-primary);
+}
+
+.wake-sub {
+  margin: 0 0 22px;
+  font-size: 14px;
+  color: var(--ink-secondary);
+  line-height: 1.55;
+}
+
+.wake-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  overflow: hidden;
+  border: 1px solid var(--border-light);
+}
+
+.wake-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--accent) 0%, #df7148 100%);
+  transition: width 0.35s ease;
+}
+
+.wake-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 12px;
+  font-size: 12px;
+  color: var(--ink-muted);
 }
