@@ -10,6 +10,7 @@ import {
   depositTreasury,
   disputeTaskEscrow,
   executeCardSpend,
+  executeOverrideSettlement,
   fundCoreAccounts,
   getNativeXlmBalance,
   getOnChainCard,
@@ -28,12 +29,17 @@ import {
   withdrawTreasury,
 } from "./stellar.js";
 import {
+  type EscalationResolutionSource,
+  type SpendEscalation,
   type StoredCard,
   type StoredEscrow,
   type VerificationTrace,
   appendLedgerEntry,
+  createSpendEscalation,
   ensureDataDir,
+  expireStaleEscalations,
   findCardByApiKey,
+  findEscalationById,
   generateCardApiKey,
   inferWorkspaceIdentity,
   loadState,
@@ -42,6 +48,19 @@ import {
   sanitizeWorkspaceId,
   saveState,
 } from "./store.js";
+import {
+  type TelegramUpdate,
+  answerTelegramCallbackQuery,
+  editEscalationResolutionMessage,
+  escapeHtml,
+  getTelegramBotUsername,
+  getTelegramDeepLinkUrl,
+  initTelegramBot,
+  isTelegramConfigured,
+  sendEscalationAlert,
+  sendTelegramMessage,
+  verifyTelegramWebhookSecret,
+} from "./telegram.js";
 
 // Ensure ephemeral cloud containers start with a valid data directory
 ensureDataDir();
@@ -152,9 +171,394 @@ function csvEscape(value: unknown): string {
   return str;
 }
 
+const ESCALATABLE_POLICY_ERROR_CODES = new Set<number>([
+  9,  // MerchantNotAllowed (Unlisted merchant)
+  10, // ExceedsPerTxLimit (Exceeds per-tx cap)
+  11, // ExceedsDailyLimit (Exceeds 24h daily cap)
+]);
+
+type EscalationAction = "approve" | "deny" | "freeze";
+
+const resolvingEscalations = new Set<string>();
+
+function dispatchEscalationIfEligible(input: {
+  workspaceId: string;
+  cardId: number;
+  agentName: string;
+  vendor: string;
+  vendorId?: string;
+  payTo: string;
+  endpoint: string;
+  amountXlm: number;
+  memo: string;
+  reason: string;
+  errorCode: number;
+  errorName: string;
+}): SpendEscalation | null {
+  if (!ESCALATABLE_POLICY_ERROR_CODES.has(input.errorCode)) {
+    return null;
+  }
+
+  const state = loadState(CONTRACT_ID, input.workspaceId);
+  expireStaleEscalations(state);
+  const escalation = createSpendEscalation(state, {
+    cardId: input.cardId,
+    agentName: input.agentName,
+    vendor: input.vendor,
+    vendorId: input.vendorId,
+    payTo: input.payTo,
+    endpoint: input.endpoint,
+    amountXlm: input.amountXlm,
+    memo: input.memo,
+    reason: input.reason,
+    errorCode: input.errorCode,
+    errorName: input.errorName,
+  });
+
+  const chatId = state.telegramChatId;
+  const companyName = state.companyName;
+  if (chatId) {
+    void sendEscalationAlert(chatId, companyName, escalation)
+      .then((messageId) => {
+        if (!messageId) return;
+        const latest = loadState(CONTRACT_ID, input.workspaceId);
+        const match = latest.escalations.find((e) => e.id === escalation.id);
+        if (match) {
+          match.telegramMessageId = messageId;
+          saveState(latest);
+        }
+      })
+      .catch(() => undefined);
+  }
+
+  return escalation;
+}
+
+function buildEscalationsPayload(workspaceId: string) {
+  const safeWorkspaceId = sanitizeWorkspaceId(workspaceId);
+  const state = loadState(CONTRACT_ID, safeWorkspaceId);
+  expireStaleEscalations(state);
+
+  const pendingCount = state.escalations.filter(
+    (e) => e.status === "pending",
+  ).length;
+
+  return {
+    workspaceId: state.workspaceId,
+    companyName: state.companyName,
+    escalations: state.escalations,
+    pendingCount,
+    telegram: {
+      configured: isTelegramConfigured(),
+      connected: Boolean(state.telegramChatId),
+      username: state.telegramUsername ?? null,
+      botUsername: getTelegramBotUsername(),
+      deepLinkUrl: getTelegramDeepLinkUrl(state.workspaceId),
+    },
+  };
+}
+
+class EscalationResolutionError extends Error {
+  public readonly statusCode: number;
+
+  constructor(statusCode: number, message: string) {
+    super(message);
+    this.name = "EscalationResolutionError";
+    this.statusCode = statusCode;
+  }
+}
+
+async function resolveWorkspaceEscalation(input: {
+  workspaceId: string;
+  escalationId: string;
+  action: EscalationAction;
+  source: EscalationResolutionSource;
+  telegramMessageIdOverride?: number;
+}): Promise<{
+  alreadyResolved: boolean;
+  escalation: SpendEscalation;
+}> {
+  const safeWorkspaceId = sanitizeWorkspaceId(input.workspaceId);
+
+  if (resolvingEscalations.has(input.escalationId)) {
+    throw new EscalationResolutionError(
+      409,
+      "This escalation is already being resolved.",
+    );
+  }
+
+  resolvingEscalations.add(input.escalationId);
+  try {
+    const state = loadState(CONTRACT_ID, safeWorkspaceId);
+    expireStaleEscalations(state);
+
+    const escalation = state.escalations.find(
+      (e) => e.id === input.escalationId,
+    );
+    if (!escalation) {
+      throw new EscalationResolutionError(
+        404,
+        `Escalation ${input.escalationId} not found in this workspace.`,
+      );
+    }
+
+    if (escalation.status !== "pending") {
+      return { alreadyResolved: true, escalation };
+    }
+
+    const sourceLabel =
+      input.source === "telegram" ? "Telegram" : "Dashboard";
+
+    let updatedEscalation: SpendEscalation;
+
+    if (input.action === "deny") {
+      escalation.status = "denied";
+      escalation.resolvedAt = new Date().toISOString();
+      escalation.resolvedBy = input.source;
+      saveState(state);
+      updatedEscalation = escalation;
+    } else if (input.action === "approve") {
+      const card = state.cards.find((c) => c.id === escalation.cardId);
+      if (card?.frozen) {
+        throw new EscalationResolutionError(
+          400,
+          `Spend Card #${card.id} is currently frozen on-chain. Unfreeze it before approving an override.`,
+        );
+      }
+
+      const settled = await executeOverrideSettlement({
+        workspaceId: safeWorkspaceId,
+        payTo: escalation.payTo,
+        amountXlm: escalation.amountXlm,
+      });
+
+      const freshState = loadState(CONTRACT_ID, safeWorkspaceId);
+      const target =
+        freshState.escalations.find((e) => e.id === input.escalationId) ??
+        escalation;
+
+      target.status = "approved_override";
+      target.resolvedAt = new Date().toISOString();
+      target.resolvedBy = input.source;
+      target.txHash = settled.txHash;
+      target.vaultWithdrawTxHash = settled.vaultWithdrawTxHash;
+
+      const verificationTrace: VerificationTrace = {
+        challengeStatus: 402,
+        payTo: target.payTo,
+        amountXlm: target.amountXlm,
+        contractId: CONTRACT_ID,
+        policyResult: "APPROVED",
+        txHash: settled.txHash,
+        explorerUrl: `https://stellar.expert/explorer/testnet/tx/${settled.txHash}`,
+      };
+
+      appendLedgerEntry(freshState, {
+        type: "settled_spend",
+        status: "settled",
+        cardId: target.cardId,
+        cardLabel: target.agentName,
+        vendorId: target.vendorId,
+        vendorName: target.vendor,
+        amountXlm: target.amountXlm,
+        memo: `[1-Time Override via ${sourceLabel}] ${target.memo}`,
+        txHash: settled.txHash,
+        verificationTrace,
+      });
+
+      updatedEscalation = target;
+    } else {
+      const { txHash } = await setCardFrozen(
+        escalation.cardId,
+        true,
+        safeWorkspaceId,
+      );
+
+      const freshState = loadState(CONTRACT_ID, safeWorkspaceId);
+      const card = freshState.cards.find((c) => c.id === escalation.cardId);
+      if (card) {
+        card.frozen = true;
+      }
+
+      const target =
+        freshState.escalations.find((e) => e.id === input.escalationId) ??
+        escalation;
+      target.status = "frozen_vault";
+      target.resolvedAt = new Date().toISOString();
+      target.resolvedBy = input.source;
+      target.txHash = txHash;
+      saveState(freshState);
+
+      updatedEscalation = target;
+    }
+
+    const latestState = loadState(CONTRACT_ID, safeWorkspaceId);
+    const telegramChatId = latestState.telegramChatId;
+    const messageId =
+      input.telegramMessageIdOverride ?? updatedEscalation.telegramMessageId;
+
+    if (telegramChatId && messageId) {
+      await editEscalationResolutionMessage(
+        telegramChatId,
+        messageId,
+        latestState.companyName,
+        updatedEscalation,
+      );
+    }
+
+    return { alreadyResolved: false, escalation: updatedEscalation };
+  } finally {
+    resolvingEscalations.delete(input.escalationId);
+  }
+}
+
+async function handleTelegramUpdate(update: TelegramUpdate): Promise<void> {
+  // 1. Handle /start <workspaceId> pairing commands
+  if (update.message?.text) {
+    const chatId = String(update.message.chat.id);
+    const text = update.message.text.trim();
+    const startMatch = text.match(/^\/start(?:@\w+)?(?:\s+([a-zA-Z0-9_-]{1,80}))?$/i);
+
+    if (startMatch) {
+      const rawWorkspaceId = startMatch[1];
+      if (!rawWorkspaceId) {
+        await sendTelegramMessage(
+          chatId,
+          `👋 Welcome to <b>ClearCap Guard</b>.\n\nOpen your ClearCap dashboard, click <b>Guard &amp; Approvals</b>, and tap <b>Open in Telegram</b> to pair your company workspace automatically.`,
+        );
+        return;
+      }
+
+      const workspaceId = sanitizeWorkspaceId(rawWorkspaceId);
+      const state = loadState(CONTRACT_ID, workspaceId);
+      state.telegramChatId = chatId;
+      const username =
+        update.message.from?.username?.trim() ||
+        update.message.from?.first_name?.trim() ||
+        undefined;
+      if (username) {
+        state.telegramUsername = username;
+      } else {
+        delete state.telegramUsername;
+      }
+      saveState(state);
+
+      await sendTelegramMessage(
+        chatId,
+        `✅ ClearCap Guard linked to workspace <b>${escapeHtml(state.companyName)}</b>. You will receive live alerts with instant override &amp; on-chain freeze controls whenever an AI agent violates a spend rule.`,
+      );
+      return;
+    }
+  }
+
+  // 2. Handle inline governance buttons (approve:<id>, deny:<id>, freeze:<id>)
+  const cq = update.callback_query;
+  if (!cq?.data) {
+    return;
+  }
+
+  const parts = cq.data.trim().split(":");
+  if (parts.length !== 2) {
+    await answerTelegramCallbackQuery(cq.id, "Unrecognized action.");
+    return;
+  }
+
+  const [rawAction, escalationId] = parts;
+  if (
+    rawAction !== "approve" &&
+    rawAction !== "deny" &&
+    rawAction !== "freeze"
+  ) {
+    await answerTelegramCallbackQuery(cq.id, "Unsupported governance action.");
+    return;
+  }
+  const action: EscalationAction = rawAction;
+
+  const found = findEscalationById(CONTRACT_ID, escalationId);
+  if (!found) {
+    await answerTelegramCallbackQuery(
+      cq.id,
+      "Escalation no longer exists (workspace may have been reset).",
+      true,
+    );
+    return;
+  }
+
+  const callbackChatId = cq.message?.chat?.id
+    ? String(cq.message.chat.id)
+    : null;
+  if (
+    found.state.telegramChatId &&
+    callbackChatId &&
+    found.state.telegramChatId !== callbackChatId
+  ) {
+    await answerTelegramCallbackQuery(
+      cq.id,
+      "Unauthorized chat for this workspace.",
+      true,
+    );
+    return;
+  }
+
+  if (resolvingEscalations.has(escalationId)) {
+    await answerTelegramCallbackQuery(
+      cq.id,
+      "Already processing on Stellar Testnet...",
+    );
+    return;
+  }
+
+  expireStaleEscalations(found.state);
+  const currentEsc = found.state.escalations.find((e) => e.id === escalationId);
+  if (!currentEsc || currentEsc.status !== "pending") {
+    const statusText = currentEsc ? currentEsc.status : "resolved";
+    await answerTelegramCallbackQuery(
+      cq.id,
+      `Already resolved (${statusText}).`,
+    );
+    if (callbackChatId && cq.message?.message_id && currentEsc) {
+      await editEscalationResolutionMessage(
+        callbackChatId,
+        cq.message.message_id,
+        found.state.companyName,
+        currentEsc,
+      );
+    }
+    return;
+  }
+
+  const immediateToast =
+    action === "approve"
+      ? "Executing 1-time override on Stellar Testnet..."
+      : action === "freeze"
+        ? "Freezing Spend Card on Stellar Testnet..."
+        : "Denying escalation...";
+
+  await answerTelegramCallbackQuery(cq.id, immediateToast);
+
+  try {
+    await resolveWorkspaceEscalation({
+      workspaceId: found.workspaceId,
+      escalationId,
+      action,
+      source: "telegram",
+      telegramMessageIdOverride: cq.message?.message_id,
+    });
+  } catch (err) {
+    const errMsg = formatError(err);
+    if (callbackChatId) {
+      await sendTelegramMessage(
+        callbackChatId,
+        `❌ <b>ClearCap Guard Action Failed</b>\n\n${escapeHtml(errMsg)}`,
+      );
+    }
+  }
+}
+
 async function buildFullState(workspaceId: string) {
   const safeWorkspaceId = sanitizeWorkspaceId(workspaceId);
   const state = loadState(CONTRACT_ID, safeWorkspaceId);
+  expireStaleEscalations(state);
   const ownerAddress = getOwnerPublicKey(safeWorkspaceId);
   const vendors = getVendorsPublic();
   const worker = getWorkerPublic();
@@ -245,6 +649,10 @@ async function buildFullState(workspaceId: string) {
     cards: state.cards,
     escrows: state.escrows,
     ledger: state.ledger,
+    pendingEscalationsCount: state.escalations.filter(
+      (e) => e.status === "pending",
+    ).length,
+    telegramConnected: Boolean(state.telegramChatId),
     kpis: {
       treasuryBalanceXlm: roundXlm(treasuryBalanceXlm),
       activeCardsCount,
@@ -940,6 +1348,21 @@ app.post("/api/cards/:id/charge", async (req: Request, res: Response) => {
         verificationTrace,
       });
 
+      const escalation = dispatchEscalationIfEligible({
+        workspaceId,
+        cardId,
+        agentName: cardLabel,
+        vendor: vendor.name,
+        vendorId: vendor.id,
+        payTo: x402Challenge.payTo,
+        endpoint: `/api/vendors/${vendor.id}/service`,
+        amountXlm: x402Challenge.amountXlm,
+        memo,
+        reason: spendResult.blockedReason,
+        errorCode: spendResult.errorCode,
+        errorName: spendResult.errorName,
+      });
+
       const fullState = await buildFullState(workspaceId);
       res.status(200).json({
         ok: false,
@@ -947,6 +1370,8 @@ app.post("/api/cards/:id/charge", async (req: Request, res: Response) => {
         reason: spendResult.blockedReason,
         errorCode: spendResult.errorCode,
         errorName: spendResult.errorName,
+        escalationId: escalation?.id ?? null,
+        escalation,
         x402Challenge,
         verificationTrace,
         ledgerEntry,
@@ -1253,6 +1678,21 @@ app.post("/api/agent/fetch", async (req: Request, res: Response) => {
         verificationTrace,
       });
 
+      const escalation = dispatchEscalationIfEligible({
+        workspaceId,
+        cardId: card.id,
+        agentName: card.label,
+        vendor: vendorName,
+        vendorId: matchedVendor?.id,
+        payTo,
+        endpoint: rawTargetUrl,
+        amountXlm,
+        memo,
+        reason: spendResult.blockedReason,
+        errorCode: spendResult.errorCode,
+        errorName: spendResult.errorName,
+      });
+
       const fullState = await buildFullState(workspaceId);
       res.status(403).json({
         ok: false,
@@ -1260,6 +1700,8 @@ app.post("/api/agent/fetch", async (req: Request, res: Response) => {
         errorCode: spendResult.errorCode,
         errorName: spendResult.errorName,
         reason: spendResult.blockedReason,
+        escalationId: escalation?.id ?? null,
+        escalation,
         verificationTrace,
         ledgerEntry,
         state: fullState,
@@ -1587,6 +2029,97 @@ app.post("/api/escrows/:id/dispute", async (req: Request, res: Response) => {
 });
 
 // -----------------------------------------------------------------------------
+// Human-in-the-Loop Spend Escalations & Live Telegram Bot Governance
+// -----------------------------------------------------------------------------
+
+app.get("/api/escalations", (req: Request, res: Response) => {
+  try {
+    const workspaceId = getRequestWorkspaceId(req);
+    res.json(buildEscalationsPayload(workspaceId));
+  } catch (err) {
+    res.status(500).json({ error: formatError(err) });
+  }
+});
+
+app.post("/api/escalations/:id/resolve", async (req: Request, res: Response) => {
+  try {
+    const workspaceId = getRequestWorkspaceId(req);
+    const escalationId = String(req.params.id ?? "").trim();
+    const rawAction = String(req.body?.action ?? "").trim().toLowerCase();
+    const rawSource = String(req.body?.source ?? "dashboard")
+      .trim()
+      .toLowerCase();
+
+    if (!escalationId) {
+      res.status(400).json({ error: "Escalation ID is required." });
+      return;
+    }
+
+    if (
+      rawAction !== "approve" &&
+      rawAction !== "deny" &&
+      rawAction !== "freeze"
+    ) {
+      res.status(400).json({
+        error: 'action must be one of "approve", "deny", or "freeze".',
+      });
+      return;
+    }
+
+    const source: EscalationResolutionSource =
+      rawSource === "telegram" ? "telegram" : "dashboard";
+
+    const result = await resolveWorkspaceEscalation({
+      workspaceId,
+      escalationId,
+      action: rawAction,
+      source,
+    });
+
+    const fullState = await buildFullState(workspaceId);
+    const escalationsPayload = buildEscalationsPayload(workspaceId);
+
+    res.json({
+      ok: true,
+      alreadyResolved: result.alreadyResolved,
+      escalation: result.escalation,
+      txHash: result.escalation.txHash ?? null,
+      escalations: escalationsPayload.escalations,
+      pendingCount: escalationsPayload.pendingCount,
+      telegram: escalationsPayload.telegram,
+      state: fullState,
+    });
+  } catch (err) {
+    if (err instanceof EscalationResolutionError) {
+      res.status(err.statusCode).json({ error: err.message });
+      return;
+    }
+    res.status(400).json({ error: formatError(err) });
+  }
+});
+
+app.post("/api/telegram/webhook", (req: Request, res: Response) => {
+  const secretHeader = req.header("X-Telegram-Bot-Api-Secret-Token");
+  if (!verifyTelegramWebhookSecret(secretHeader)) {
+    res.status(401).json({ ok: false, error: "Invalid Telegram webhook secret" });
+    return;
+  }
+
+  // Acknowledge Telegram webhook immediately to avoid retry storms while
+  // Soroban Testnet transactions confirm asynchronously.
+  res.status(200).json({ ok: true });
+
+  const update = req.body as TelegramUpdate | undefined;
+  if (update && typeof update === "object") {
+    void handleTelegramUpdate(update).catch((err) => {
+      console.warn(
+        `[clearcap/telegram] Webhook update error: ${formatError(err)}`,
+      );
+    });
+  }
+});
+
+// -----------------------------------------------------------------------------
 // Accounting CSV Export
 // -----------------------------------------------------------------------------
 
@@ -1642,4 +2175,5 @@ app.listen(PORT, HOST, () => {
   console.log(
     `[clearcap/server] Listening on http://${HOST}:${PORT} | Stellar Testnet contract ${CONTRACT_ID}`,
   );
+  void initTelegramBot();
 });

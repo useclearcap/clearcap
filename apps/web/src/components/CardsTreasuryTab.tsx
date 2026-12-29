@@ -45,12 +45,16 @@ interface CardsTreasuryTabProps {
   state: WorkspaceStateResponse;
   onStateChange: (next: WorkspaceStateResponse) => void;
   onNotify: (kind: "success" | "error", message: string) => void;
+  onOpenApprovals?: () => void;
+  onEscalationCreated?: () => void;
 }
 
 export function CardsTreasuryTab({
   state,
   onStateChange,
   onNotify,
+  onOpenApprovals,
+  onEscalationCreated,
 }: CardsTreasuryTabProps) {
   const [treasuryAmount, setTreasuryAmount] = useState("10");
   const [treasuryBusy, setTreasuryBusy] = useState<"deposit" | "withdraw" | null>(
@@ -290,6 +294,9 @@ console.log(data);`;
         }
       }
       if (result.blocked) {
+        if (result.escalationId) {
+          onEscalationCreated?.();
+        }
         onNotify(
           "error",
           `Proxy Blocked (HTTP 403): ${result.reason ?? "Rejected by on-chain card policy"}`,
@@ -1142,6 +1149,27 @@ console.log(data);`;
                         >
                           {proxyResult.reason}
                         </div>
+                        {proxyResult.escalationId && onOpenApprovals && (
+                          <div className="escalation-callout" style={{ marginTop: 10 }}>
+                            <div className="escalation-callout-copy">
+                              <span>
+                                <strong>Escalation sent to ClearCap Guard</strong>{" "}
+                                — Approve 1-time override or freeze vault in
+                                Telegram or Approvals Drawer
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              onClick={() => {
+                                setAgentModalCard(null);
+                                onOpenApprovals();
+                              }}
+                            >
+                              <span>Open Approvals</span>
+                            </button>
+                          </div>
+                        )}
                         {proxyResult.verificationTrace && (
                           <VerificationDrawer
                             trace={proxyResult.verificationTrace}
@@ -1171,6 +1199,27 @@ console.log(data);`;
                               <span>Verify TX on Stellar Expert</span>
                               <ExternalLink size={12} />
                             </a>
+                          </div>
+                        )}
+                        {proxyResult.escalationId && onOpenApprovals && (
+                          <div className="escalation-callout" style={{ marginTop: 10 }}>
+                            <div className="escalation-callout-copy">
+                              <span>
+                                <strong>Escalation sent to ClearCap Guard</strong>{" "}
+                                — Approve 1-time override or freeze vault in
+                                Telegram or Approvals Drawer
+                              </span>
+                            </div>
+                            <button
+                              type="button"
+                              className="btn btn-primary btn-sm"
+                              onClick={() => {
+                                setAgentModalCard(null);
+                                onOpenApprovals();
+                              }}
+                            >
+                              <span>Open Approvals</span>
+                            </button>
                           </div>
                         )}
                         {proxyResult.verificationTrace && (

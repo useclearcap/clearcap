@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Loader2, LogOut, Wallet } from "lucide-react";
+import { Loader2, LogOut, ShieldAlert, ShieldCheck, Wallet } from "lucide-react";
 import { fetchHorizonTestnetBalance, formatXlm, shortAddress } from "../api";
 
 export interface ToastAction {
@@ -14,6 +14,9 @@ interface WalletBarProps {
   connectedWalletAddress: string | null;
   connectingWallet: boolean;
   switchingWorkspace: boolean;
+  pendingEscalationsCount: number;
+  telegramConnected: boolean;
+  onOpenApprovals: () => void;
   onConnectWallet: () => Promise<void>;
   onDisconnectWallet: () => Promise<void>;
 }
@@ -25,6 +28,9 @@ export function WalletBar({
   connectedWalletAddress,
   connectingWallet,
   switchingWorkspace,
+  pendingEscalationsCount,
+  telegramConnected,
+  onOpenApprovals,
   onConnectWallet,
   onDisconnectWallet,
 }: WalletBarProps) {
@@ -52,6 +58,42 @@ export function WalletBar({
 
   return (
     <div className="top-utility-bar">
+      <button
+        type="button"
+        className={`guard-trigger-btn ${
+          pendingEscalationsCount > 0 ? "has-pending" : ""
+        }`}
+        onClick={onOpenApprovals}
+      >
+        {pendingEscalationsCount > 0 ? (
+          <>
+            <span className="guard-live-dot" aria-hidden="true" />
+            <ShieldAlert size={13} color="#C85228" />
+            <span>Guard &amp; Approvals</span>
+            <span className="guard-pending-badge tabular">
+              {pendingEscalationsCount}{" "}
+              {pendingEscalationsCount === 1
+                ? "Pending Approval"
+                : "Pending Approvals"}
+            </span>
+          </>
+        ) : (
+          <>
+            <ShieldCheck
+              size={13}
+              color={telegramConnected ? "#2E6F40" : "#6E6A63"}
+            />
+            <span>Guard &amp; Approvals</span>
+            {telegramConnected && (
+              <span
+                className="contract-pill-dot"
+                title="Telegram Guard Connected"
+              />
+            )}
+          </>
+        )}
+      </button>
+
       <div
         className="wallet-pill"
         title={`On-Chain Treasury Vault Owner: ${ownerAddress}`}

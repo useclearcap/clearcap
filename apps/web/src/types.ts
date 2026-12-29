@@ -43,6 +43,8 @@ export interface VerificationTrace {
   errorCode?: number;
   errorName?: string;
   reason?: string;
+  escalationId?: string | null;
+  escalation?: SpendEscalation | null;
   txHash?: string;
   receiptId?: number;
   explorerUrl?: string;
@@ -113,6 +115,67 @@ export interface KpiSummary {
   lockedEscrowXlm: number;
 }
 
+export type EscalationStatus =
+  | "pending"
+  | "approved_override"
+  | "denied"
+  | "frozen_vault"
+  | "expired";
+
+export type EscalationResolutionSource = "telegram" | "dashboard";
+
+export interface SpendEscalation {
+  id: string;
+  workspaceId: string;
+  cardId: number;
+  agentName: string;
+  vendor: string;
+  vendorId?: string;
+  payTo: string;
+  endpoint: string;
+  amountUsdc: number;
+  amountXlm: number;
+  memo: string;
+  reason: string;
+  errorCode?: number;
+  errorName?: string;
+  status: EscalationStatus;
+  createdAt: string;
+  expiresAt: string;
+  resolvedAt?: string;
+  resolvedBy?: EscalationResolutionSource;
+  txHash?: string;
+  vaultWithdrawTxHash?: string;
+  telegramMessageId?: number;
+}
+
+export interface TelegramGuardStatus {
+  configured: boolean;
+  connected: boolean;
+  username: string | null;
+  botUsername: string | null;
+  deepLinkUrl: string | null;
+}
+
+export interface EscalationsResponse {
+  workspaceId: string;
+  companyName: string;
+  escalations: SpendEscalation[];
+  pendingCount: number;
+  telegram: TelegramGuardStatus;
+}
+
+export interface ResolveEscalationResponse {
+  ok: boolean;
+  alreadyResolved: boolean;
+  escalation: SpendEscalation;
+  txHash: string | null;
+  escalations: SpendEscalation[];
+  pendingCount: number;
+  telegram: TelegramGuardStatus;
+  state: WorkspaceStateResponse;
+}
+
 export type WorkspaceIdentityType = "workspace" | "wallet";
 
 export interface WorkspaceStateResponse {
@@ -133,6 +196,8 @@ export interface WorkspaceStateResponse {
   cards: SpendCard[];
   escrows: TaskEscrow[];
   ledger: LedgerEntry[];
+  pendingEscalationsCount?: number;
+  telegramConnected?: boolean;
   kpis: KpiSummary;
 }
 
@@ -153,6 +218,8 @@ export interface ChargeResponse {
   reason?: string;
   errorCode?: number;
   errorName?: string;
+  escalationId?: string | null;
+  escalation?: SpendEscalation | null;
   txHash?: string;
   receiptId?: number;
   x402Challenge?: X402Challenge;
@@ -172,6 +239,8 @@ export interface AgentProxyResponse {
   errorCode?: number;
   errorName?: string;
   reason?: string;
+  escalationId?: string | null;
+  escalation?: SpendEscalation | null;
   txHash?: string;
   receiptId?: number;
   paidXlm?: number;

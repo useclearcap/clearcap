@@ -147,6 +147,42 @@ export type LedgerEntryType =
 
 export type LedgerStatus = "settled" | "blocked" | "locked" | "refunded";
 
+export type EscalationStatus =
+  | "pending"
+  | "approved_override"
+  | "denied"
+  | "frozen_vault"
+  | "expired";
+
+export type EscalationResolutionSource = "telegram" | "dashboard";
+
+export const ESCALATION_TTL_MS = 5 * 60 * 1000;
+
+export interface SpendEscalation {
+  id: string;
+  workspaceId: string;
+  cardId: number;
+  agentName: string;
+  vendor: string;
+  vendorId?: string;
+  payTo: string;
+  endpoint: string;
+  amountUsdc: number;
+  amountXlm: number;
+  memo: string;
+  reason: string;
+  errorCode?: number;
+  errorName?: string;
+  status: EscalationStatus;
+  createdAt: string;
+  expiresAt: string;
+  resolvedAt?: string;
+  resolvedBy?: EscalationResolutionSource;
+  txHash?: string;
+  vaultWithdrawTxHash?: string;
+  telegramMessageId?: number;
+}
+
 export interface LedgerEntry {
   id: string;
   type: LedgerEntryType;
@@ -172,6 +208,8 @@ export interface WorkspaceState {
   companyName: string;
   identityType: WorkspaceIdentityType;
   walletAddress?: string;
+  telegramChatId?: string;
+  telegramUsername?: string;
   initialized: boolean;
   contractId: string;
   bootstrappedAt?: string;
@@ -179,6 +217,7 @@ export interface WorkspaceState {
   cards: StoredCard[];
   escrows: StoredEscrow[];
   ledger: LedgerEntry[];
+  escalations: SpendEscalation[];
 }
 
 export function createDefaultState(
@@ -202,6 +241,7 @@ export function createDefaultState(
     cards: [],
     escrows: [],
     ledger: [],
+    escalations: [],
   };
 }
 
@@ -273,6 +313,13 @@ function hydrateWorkspaceState(
     companyName: sanitizeCompanyName(parsed.companyName, DEFAULT_COMPANY_NAME),
     identityType,
     ...(walletAddress ? { walletAddress } : {}),
+    ...(typeof parsed.telegramChatId === "string" && parsed.telegramChatId.trim()
+      ? { telegramChatId: parsed.telegramChatId.trim() }
+      : {}),
+    ...(typeof parsed.telegramUsername === "string" &&
+    parsed.telegramUsername.trim()
+      ? { telegramUsername: parsed.telegramUsername.trim() }
+      : {}),
     initialized: Boolean(parsed.initialized),
     contractId,
     bootstrappedAt: parsed.bootstrappedAt,
@@ -283,6 +330,7 @@ function hydrateWorkspaceState(
     cards,
     escrows: Array.isArray(parsed.escrows) ? parsed.escrows : [],
     ledger: Array.isArray(parsed.ledger) ? parsed.ledger : [],
+    escalations: Array.isArray(parsed.escalations) ? parsed.escalations : [],
   };
 
   return { state: loaded, dirty };
@@ -421,4 +469,131 @@ export function appendLedgerEntry(
   state.ledger.unshift(created);
   saveState(state);
   return created;
+}
+
+export function generateEscalationId(): string {
+  return `esc_${crypto.randomBytes(6).toString("hex")}`;
+}
+
+export function expireStaleEscalations(state: WorkspaceState): boolean {
+  const now = Date.now();
+  let changed = false;
+
+  for (const escalation of state.escalations) {
+    if (escalation.status !== "pending") {
+      continue;
+    }
+    const expiresMs = Date.parse(escalation.expiresAt);
+    if (Number.isFinite(expiresMs) && now >= expiresMs) {
+      escalation.status = "expired";
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    saveState(state);
+  }
+  return changed;
+}
+
+export function createSpendEscalation(
+  state: WorkspaceState,
+  input: {
+    cardId: number;
+    agentName: string;
+    vendor: string;
+    vendorId?: string;
+    payTo: string;
+    endpoint: string;
+    amountXlm: number;
+    memo: string;
+    reason: string;
+    errorCode?: number;
+    errorName?: string;
+  },
+): SpendEscalation {
+  const nowMs = Date.now();
+  const created: SpendEscalation = {
+    id: generateEscalationId(),
+    workspaceId: state.workspaceId,
+    cardId: input.cardId,
+    agentName: input.agentName,
+    vendor: input.vendor,
+    ...(input.vendorId ? { vendorId: input.vendorId } : {}),
+    payTo: input.payTo,
+    endpoint: input.endpoint,
+    amountUsdc: input.amountXlm,
+    amountXlm: input.amountXlm,
+    memo: input.memo,
+    reason: input.reason,
+    ...(input.errorCode !== undefined ? { errorCode: input.errorCode } : {}),
+    ...(input.errorName ? { errorName: input.errorName } : {}),
+    status: "pending",
+    createdAt: new Date(nowMs).toISOString(),
+    expiresAt: new Date(nowMs + ESCALATION_TTL_MS).toISOString(),
+  };
+
+  state.escalations.unshift(created);
+  // Keep recent history bounded to 50 escalations per workspace
+  if (state.escalations.length > 50) {
+    state.escalations = state.escalations.slice(0, 50);
+  }
+  saveState(state);
+  return created;
+}
+
+export function findEscalationById(
+  contractId: string,
+  escalationId: string,
+): {
+  workspaceId: string;
+  state: WorkspaceState;
+  escalation: SpendEscalation;
+} | null {
+  const trimmedId = escalationId.trim();
+  if (!trimmedId) {
+    return null;
+  }
+
+  ensureDataDir();
+  const checkedIds = new Set<string>();
+
+  try {
+    const entries = fs.readdirSync(WORKSPACES_DIR, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".json")) {
+        continue;
+      }
+      const wsId = sanitizeWorkspaceId(entry.name.slice(0, -".json".length));
+      if (checkedIds.has(wsId)) {
+        continue;
+      }
+      checkedIds.add(wsId);
+
+      const state = loadState(contractId, wsId);
+      const escalation = state.escalations.find((e) => e.id === trimmedId);
+      if (escalation) {
+        return { workspaceId: state.workspaceId, state, escalation };
+      }
+    }
+  } catch {
+    // Ignore scan errors and check legacy fallback below
+  }
+
+  if (
+    !checkedIds.has(DEFAULT_WORKSPACE_ID) &&
+    fs.existsSync(LEGACY_STATE_FILE_PATH)
+  ) {
+    const defaultState = loadState(contractId, DEFAULT_WORKSPACE_ID);
+    const escalation = defaultState.escalations.find((e) => e.id === trimmedId);
+    if (escalation) {
+      return {
+        workspaceId: defaultState.workspaceId,
+        state: defaultState,
+        escalation,
+      };
+    }
+  }
+
+  return null;
 }

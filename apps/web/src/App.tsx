@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import {
   Check,
   CreditCard,
@@ -17,18 +23,25 @@ import {
 import {
   bootstrapWorkspace,
   createFreshBrowserWorkspace,
+  fetchEscalations,
   fetchState,
   fetchStateWithWakeRetry,
   getActiveWorkspaceId,
   getConnectedWalletFromWorkspaceId,
   renameWorkspace,
   resetWorkspace,
+  resolveEscalation,
   returnToBrowserWorkspace,
   shortAddress,
   stellarExpertContractUrl,
+  stellarExpertTxUrl,
   switchToWalletWorkspace,
   type WakeStatus,
 } from "./api";
+import {
+  ApprovalsDrawer,
+  type EscalationAction,
+} from "./components/ApprovalsDrawer";
 import { CardsTreasuryTab } from "./components/CardsTreasuryTab";
 import { ClearcapLogo } from "./components/ClearcapLogo";
 import { EscrowTab } from "./components/EscrowTab";
@@ -36,7 +49,11 @@ import { LiveChargeTab } from "./components/LiveChargeTab";
 import { ReceiptsLedgerTab } from "./components/ReceiptsLedgerTab";
 import { WalletBar, type ToastAction } from "./components/WalletBar";
 import { WelcomeScreen } from "./components/WelcomeScreen";
-import type { WorkspaceStateResponse } from "./types";
+import type {
+  EscalationsResponse,
+  EscalationStatus,
+  WorkspaceStateResponse,
+} from "./types";
 import { connectVarialWallet } from "./wallet";
 
 type TabId = "cards" | "charge" | "escrow" | "ledger";
@@ -68,6 +85,21 @@ export function App() {
   const [editingCompany, setEditingCompany] = useState(false);
   const [companyDraft, setCompanyDraft] = useState("");
   const [savingCompany, setSavingCompany] = useState(false);
+
+  // Human-in-the-Loop Guard & Approvals Drawer + Telegram real-time sync
+  const [escalationsData, setEscalationsData] =
+    useState<EscalationsResponse | null>(null);
+  const [showApprovalsDrawer, setShowApprovalsDrawer] = useState(false);
+  const [resolvingEscalation, setResolvingEscalation] = useState<{
+    id: string;
+    action: EscalationAction;
+  } | null>(null);
+
+  const prevEscalationSnapshotRef = useRef<{
+    workspaceId: string;
+    statuses: Map<string, EscalationStatus>;
+    telegramConnected: boolean;
+  } | null>(null);
 
   const connectedWalletAddress =
     getConnectedWalletFromWorkspaceId(workspaceId) ??
@@ -129,11 +161,187 @@ export function App() {
     };
   }, [retryNonce]);
 
+  const syncEscalations = useCallback(async () => {
+    try {
+      const next = await fetchEscalations();
+      if (next.workspaceId !== getActiveWorkspaceId()) {
+        return;
+      }
+      const prev = prevEscalationSnapshotRef.current;
+
+      if (prev && prev.workspaceId === next.workspaceId) {
+        if (!prev.telegramConnected && next.telegram.connected) {
+          const handle = next.telegram.username
+            ? ` (@${next.telegram.username})`
+            : "";
+          notify(
+            "success",
+            `Telegram Guard connected${handle}. Live phone alerts & kill-switch controls are active.`,
+          );
+        }
+
+        let needsWorkspaceRefresh = false;
+        for (const esc of next.escalations) {
+          const priorStatus = prev.statuses.get(esc.id);
+          if (priorStatus === "pending" && esc.status !== "pending") {
+            if (
+              esc.status === "approved_override" ||
+              esc.status === "frozen_vault"
+            ) {
+              needsWorkspaceRefresh = true;
+            }
+
+            if (esc.resolvedBy === "telegram") {
+              const txAction = esc.txHash
+                ? {
+                    label: "View on Stellar Expert",
+                    url: stellarExpertTxUrl(esc.txHash),
+                  }
+                : undefined;
+
+              if (esc.status === "approved_override") {
+                notify(
+                  "success",
+                  `Resolved via Telegram: 1-time override settled for ${esc.vendor}.`,
+                  txAction,
+                );
+              } else if (esc.status === "frozen_vault") {
+                notify(
+                  "error",
+                  `Resolved via Telegram: ${esc.agentName} frozen on-chain.`,
+                  txAction,
+                );
+              } else if (esc.status === "denied") {
+                notify(
+                  "success",
+                  `Resolved via Telegram: Escalation denied for ${esc.vendor}.`,
+                );
+              }
+            }
+          }
+        }
+
+        if (needsWorkspaceRefresh) {
+          void fetchState()
+            .then((fresh) => setState(fresh))
+            .catch(() => undefined);
+        }
+      }
+
+      prevEscalationSnapshotRef.current = {
+        workspaceId: next.workspaceId,
+        statuses: new Map(next.escalations.map((e) => [e.id, e.status])),
+        telegramConnected: next.telegram.connected,
+      };
+      setEscalationsData(next);
+    } catch {
+      // Silent background poll failure — retry on next interval
+    }
+  }, [notify]);
+
+  const isWorkspaceInitialized = Boolean(state?.initialized);
+
+  useEffect(() => {
+    if (!isWorkspaceInitialized) {
+      setEscalationsData(null);
+      prevEscalationSnapshotRef.current = null;
+      return;
+    }
+
+    let cancelled = false;
+    const poll = () => {
+      if (cancelled) return;
+      if (
+        typeof document !== "undefined" &&
+        document.visibilityState === "hidden"
+      ) {
+        return;
+      }
+      void syncEscalations();
+    };
+
+    poll();
+    const interval = window.setInterval(poll, 4_000);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        poll();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [isWorkspaceInitialized, workspaceId, syncEscalations]);
+
+  async function handleResolveEscalation(
+    escalationId: string,
+    action: EscalationAction,
+  ) {
+    setResolvingEscalation({ id: escalationId, action });
+    try {
+      const res = await resolveEscalation(escalationId, action);
+      setState(res.state);
+      const nextEscalations: EscalationsResponse = {
+        workspaceId: res.state.workspaceId,
+        companyName: res.state.companyName,
+        escalations: res.escalations,
+        pendingCount: res.pendingCount,
+        telegram: res.telegram,
+      };
+      prevEscalationSnapshotRef.current = {
+        workspaceId: nextEscalations.workspaceId,
+        statuses: new Map(
+          nextEscalations.escalations.map((e) => [e.id, e.status]),
+        ),
+        telegramConnected: nextEscalations.telegram.connected,
+      };
+      setEscalationsData(nextEscalations);
+
+      const txAction = res.txHash
+        ? {
+            label: "View on Stellar Expert",
+            url: stellarExpertTxUrl(res.txHash),
+          }
+        : undefined;
+
+      if (res.alreadyResolved) {
+        notify("success", `Escalation was already resolved (${res.escalation.status}).`);
+      } else if (action === "approve") {
+        notify(
+          "success",
+          `1-time override settled on Stellar Testnet for ${res.escalation.vendor}.`,
+          txAction,
+        );
+      } else if (action === "freeze") {
+        notify(
+          "error",
+          `${res.escalation.agentName} frozen on-chain via spend_vault kill switch.`,
+          txAction,
+        );
+      } else {
+        notify("success", `Escalation denied for ${res.escalation.vendor}.`);
+      }
+    } catch (err) {
+      notify(
+        "error",
+        err instanceof Error
+          ? err.message
+          : "Failed to resolve spend escalation.",
+      );
+    } finally {
+      setResolvingEscalation(null);
+    }
+  }
+
   const refreshWorkspace = useCallback(async () => {
     setRefreshing(true);
     try {
       const data = await fetchState();
       setState(data);
+      void syncEscalations();
     } catch (err) {
       notify(
         "error",
@@ -144,7 +352,7 @@ export function App() {
     } finally {
       setRefreshing(false);
     }
-  }, [notify]);
+  }, [notify, syncEscalations]);
 
   async function handleBootstrap(companyName: string) {
     setBootstrapping(true);
@@ -351,6 +559,9 @@ export function App() {
     try {
       const res = await resetWorkspace();
       setState(res.state);
+      setEscalationsData(null);
+      setShowApprovalsDrawer(false);
+      prevEscalationSnapshotRef.current = null;
       setShowResetModal(false);
       setEditingCompany(false);
       setActiveTab("cards");
@@ -509,6 +720,11 @@ export function App() {
 
   const isWalletLinked =
     state.identityType === "wallet" || Boolean(connectedWalletAddress);
+
+  const pendingEscalationsCount =
+    escalationsData?.pendingCount ?? state.pendingEscalationsCount ?? 0;
+  const telegramConnected =
+    escalationsData?.telegram.connected ?? Boolean(state.telegramConnected);
 
   return (
     <div className="app-shell">
@@ -714,6 +930,12 @@ export function App() {
           connectedWalletAddress={connectedWalletAddress}
           connectingWallet={connectingWallet}
           switchingWorkspace={switchingWorkspace}
+          pendingEscalationsCount={pendingEscalationsCount}
+          telegramConnected={telegramConnected}
+          onOpenApprovals={() => {
+            setShowApprovalsDrawer(true);
+            void syncEscalations();
+          }}
           onConnectWallet={handleConnectWalletFromBar}
           onDisconnectWallet={handleDisconnectWallet}
         />
@@ -723,6 +945,11 @@ export function App() {
             state={state}
             onStateChange={setState}
             onNotify={notify}
+            onOpenApprovals={() => {
+              setShowApprovalsDrawer(true);
+              void syncEscalations();
+            }}
+            onEscalationCreated={() => void syncEscalations()}
           />
         )}
         {activeTab === "charge" && (
@@ -730,6 +957,11 @@ export function App() {
             state={state}
             onStateChange={setState}
             onNotify={notify}
+            onOpenApprovals={() => {
+              setShowApprovalsDrawer(true);
+              void syncEscalations();
+            }}
+            onEscalationCreated={() => void syncEscalations()}
           />
         )}
         {activeTab === "escrow" && (
@@ -741,6 +973,15 @@ export function App() {
         )}
         {activeTab === "ledger" && <ReceiptsLedgerTab state={state} />}
       </main>
+
+      <ApprovalsDrawer
+        open={showApprovalsDrawer}
+        companyName={state.companyName}
+        data={escalationsData}
+        resolving={resolvingEscalation}
+        onClose={() => setShowApprovalsDrawer(false)}
+        onResolve={handleResolveEscalation}
+      />
 
       {showResetModal && (
         <div

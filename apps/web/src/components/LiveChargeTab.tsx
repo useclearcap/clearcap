@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import {
   AlertOctagon,
   ArrowRight,
+  Bell,
   CheckCircle2,
   ExternalLink,
   Loader2,
@@ -27,12 +28,16 @@ interface LiveChargeTabProps {
   state: WorkspaceStateResponse;
   onStateChange: (next: WorkspaceStateResponse) => void;
   onNotify: (kind: "success" | "error", message: string) => void;
+  onOpenApprovals?: () => void;
+  onEscalationCreated?: () => void;
 }
 
 export function LiveChargeTab({
   state,
   onStateChange,
   onNotify,
+  onOpenApprovals,
+  onEscalationCreated,
 }: LiveChargeTabProps) {
   const [selectedCardId, setSelectedCardId] = useState<number>(
     state.cards[0]?.id ?? 0,
@@ -80,6 +85,9 @@ export function LiveChargeTab({
       onStateChange(res.state);
 
       if (res.blocked) {
+        if (res.escalationId) {
+          onEscalationCreated?.();
+        }
         onNotify(
           "error",
           `Blocked Fraud Alert: ${res.reason ?? "Rejected by Spend Card policy"}`,
@@ -610,6 +618,29 @@ export function LiveChargeTab({
                 </div>
               </div>
 
+              {lastResult.escalationId && (
+                <div className="escalation-callout">
+                  <div className="escalation-callout-copy">
+                    <Bell size={15} color="#C85228" style={{ flexShrink: 0, marginTop: 1 }} />
+                    <span>
+                      <strong>Escalation sent to ClearCap Guard</strong> —
+                      Approve 1-time override or freeze vault in Telegram or
+                      Approvals Drawer
+                    </span>
+                  </div>
+                  {onOpenApprovals && (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={onOpenApprovals}
+                    >
+                      <span>Open Approvals Drawer</span>
+                      <ArrowRight size={13} />
+                    </button>
+                  )}
+                </div>
+              )}
+
               {activeTrace && <VerificationDrawer trace={activeTrace} />}
 
               {selectedCard?.frozen && (
@@ -740,6 +771,29 @@ export function LiveChargeTab({
                         tokens · {String(lastResult.vendorPayload.latencyMs)} ms
                       </span>
                     </div>
+                  )}
+                </div>
+              )}
+
+              {lastResult.escalationId && (
+                <div className="escalation-callout">
+                  <div className="escalation-callout-copy">
+                    <Bell size={15} color="#C85228" style={{ flexShrink: 0, marginTop: 1 }} />
+                    <span>
+                      <strong>Escalation sent to ClearCap Guard</strong> —
+                      Approve 1-time override or freeze vault in Telegram or
+                      Approvals Drawer
+                    </span>
+                  </div>
+                  {onOpenApprovals && (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-sm"
+                      onClick={onOpenApprovals}
+                    >
+                      <span>Open Approvals Drawer</span>
+                      <ArrowRight size={13} />
+                    </button>
                   )}
                 </div>
               )}

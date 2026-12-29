@@ -1,7 +1,9 @@
 import type {
   AgentProxyResponse,
   ChargeResponse,
+  EscalationsResponse,
   EscrowCreateResponse,
+  ResolveEscalationResponse,
   WorkspaceStateResponse,
 } from "./types";
 
@@ -531,6 +533,25 @@ export function disputeEscrow(escrowId: number): Promise<{
     method: "POST",
     body: JSON.stringify({}),
   });
+}
+
+export function fetchEscalations(): Promise<EscalationsResponse> {
+  return requestJson<EscalationsResponse>("/api/escalations", {
+    method: "GET",
+  });
+}
+
+export function resolveEscalation(
+  escalationId: string,
+  action: "approve" | "deny" | "freeze",
+): Promise<ResolveEscalationResponse> {
+  return requestJson<ResolveEscalationResponse>(
+    `/api/escalations/${encodeURIComponent(escalationId)}/resolve`,
+    {
+      method: "POST",
+      body: JSON.stringify({ action, source: "dashboard" }),
+    },
+  );
 }
 
 export function getCsvExportUrl(workspaceId?: string): string {

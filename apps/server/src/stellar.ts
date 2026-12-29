@@ -524,14 +524,15 @@ async function invokeContractRead<T>(
   return scValToNative(sim.result.retval) as T;
 }
 
-async function invokeContractWrite<T>(
+async function invokeContractWriteForTarget<T>(
+  targetContractId: string,
   signer: Keypair,
   method: string,
   args: xdr.ScVal[],
 ): Promise<{ txHash: string; value: T }> {
   return withTxLock(async () => {
     const account = await sorobanServer.getAccount(signer.publicKey());
-    const contract = new Contract(CONTRACT_ID);
+    const contract = new Contract(targetContractId);
 
     const tx = new TransactionBuilder(account, {
       fee: BASE_FEE,
@@ -600,6 +601,14 @@ async function invokeContractWrite<T>(
 
     throw new Error(`Timed out waiting for transaction ${txHash} to confirm`);
   });
+}
+
+async function invokeContractWrite<T>(
+  signer: Keypair,
+  method: string,
+  args: xdr.ScVal[],
+): Promise<{ txHash: string; value: T }> {
+  return invokeContractWriteForTarget<T>(CONTRACT_ID, signer, method, args);
 }
 
 export async function verifySettledTransaction(
@@ -1054,4 +1063,70 @@ export async function disputeTaskEscrow(
   );
 
   return { txHash };
+}
+
+// -----------------------------------------------------------------------------
+// Human-in-the-Loop 1-Time Override Settlement (Vault Withdraw + SAC Transfer)
+// -----------------------------------------------------------------------------
+
+export async function executeOverrideSettlement(input: {
+  workspaceId: string;
+  payTo: string;
+  amountXlm: number;
+}): Promise<{
+  txHash: string;
+  vaultWithdrawTxHash: string;
+  amountXlm: number;
+}> {
+  const ownerRecord = getOrCreateWorkspaceOwnerRecord(input.workspaceId);
+  const ownerKp = Keypair.fromSecret(ownerRecord.secret);
+  const amountStroops = xlmToStroops(input.amountXlm);
+
+  let recipientScVal: xdr.ScVal;
+  try {
+    recipientScVal = new Address(input.payTo.trim()).toScVal();
+  } catch {
+    throw new Error(`Invalid override recipient Stellar address: ${input.payTo}`);
+  }
+
+  // Step 1: Debit the workspace owner's on-chain TreasuryBalance inside spend_vault
+  // without ever weakening the Spend Card's on-chain policy limits.
+  const { txHash: vaultWithdrawTxHash } = await invokeContractWrite<void>(
+    ownerKp,
+    "withdraw_treasury",
+    [
+      new Address(ownerKp.publicKey()).toScVal(),
+      new Address(XLM_SAC_ADDRESS).toScVal(),
+      nativeToScVal(amountStroops, { type: "i128" }),
+    ],
+  );
+
+  // Step 2: Settle directly to the vendor via the SEP-41 XLM Stellar Asset Contract.
+  try {
+    const { txHash } = await invokeContractWriteForTarget<void>(
+      XLM_SAC_ADDRESS,
+      ownerKp,
+      "transfer",
+      [
+        new Address(ownerKp.publicKey()).toScVal(),
+        recipientScVal,
+        nativeToScVal(amountStroops, { type: "i128" }),
+      ],
+    );
+
+    return {
+      txHash,
+      vaultWithdrawTxHash,
+      amountXlm: input.amountXlm,
+    };
+  } catch (transferErr) {
+    // Best-effort return of withdrawn funds back into spend_vault if transfer fails
+    await invokeContractWrite<void>(ownerKp, "deposit_treasury", [
+      new Address(ownerKp.publicKey()).toScVal(),
+      new Address(XLM_SAC_ADDRESS).toScVal(),
+      nativeToScVal(amountStroops, { type: "i128" }),
+    ]).catch(() => undefined);
+
+    throw transferErr;
+  }
 }
