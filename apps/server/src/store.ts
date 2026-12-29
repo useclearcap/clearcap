@@ -17,6 +17,8 @@ export const LEGACY_STATE_FILE_PATH = path.join(DATA_DIR, "clearcap-state.json")
 
 export const DEFAULT_WORKSPACE_ID = "default";
 export const DEFAULT_COMPANY_NAME = "Northstar AI Ops";
+export const DEFAULT_VELOCITY_LIMIT_PER_MIN = 3;
+export const VELOCITY_WINDOW_MS = 60_000;
 
 export type WorkspaceIdentityType = "workspace" | "wallet";
 
@@ -101,6 +103,7 @@ export interface StoredCard {
   allowedVendorIds: string[];
   expiresAt: number;
   frozen: boolean;
+  velocityLimitPerMin: number;
   issuedTxHash: string;
   createdAt: string;
 }
@@ -154,7 +157,10 @@ export type EscalationStatus =
   | "frozen_vault"
   | "expired";
 
-export type EscalationResolutionSource = "telegram" | "dashboard";
+export type EscalationResolutionSource =
+  | "telegram"
+  | "dashboard"
+  | "velocity_guard";
 
 export const ESCALATION_TTL_MS = 5 * 60 * 1000;
 
@@ -171,6 +177,11 @@ export interface SpendEscalation {
   amountXlm: number;
   memo: string;
   reason: string;
+  agentIntent?: string;
+  riskBadge?: string;
+  riskTag?: string;
+  velocityCount?: number;
+  velocityWindowSec?: number;
   errorCode?: number;
   errorName?: string;
   status: EscalationStatus;
@@ -200,6 +211,9 @@ export interface LedgerEntry {
   errorCode?: number;
   errorName?: string;
   blockedReason?: string;
+  riskTag?: string;
+  riskBadge?: string;
+  agentIntent?: string;
   verificationTrace?: VerificationTrace;
 }
 
@@ -210,6 +224,7 @@ export interface WorkspaceState {
   walletAddress?: string;
   telegramChatId?: string;
   telegramUsername?: string;
+  telegramLinkedAt?: string;
   initialized: boolean;
   contractId: string;
   bootstrappedAt?: string;
@@ -290,14 +305,26 @@ function hydrateWorkspaceState(
   const cards: StoredCard[] = Array.isArray(parsed.cards)
     ? parsed.cards.map((rawCard) => {
         const card = rawCard as Partial<StoredCard>;
+        let nextCard = card as StoredCard;
         if (!card.apiKey || typeof card.apiKey !== "string") {
           dirty = true;
-          return {
-            ...(card as StoredCard),
+          nextCard = {
+            ...nextCard,
             apiKey: generateCardApiKey(),
           };
         }
-        return card as StoredCard;
+        if (
+          typeof card.velocityLimitPerMin !== "number" ||
+          !Number.isFinite(card.velocityLimitPerMin) ||
+          card.velocityLimitPerMin <= 0
+        ) {
+          dirty = true;
+          nextCard = {
+            ...nextCard,
+            velocityLimitPerMin: DEFAULT_VELOCITY_LIMIT_PER_MIN,
+          };
+        }
+        return nextCard;
       })
     : [];
 
@@ -319,6 +346,10 @@ function hydrateWorkspaceState(
     ...(typeof parsed.telegramUsername === "string" &&
     parsed.telegramUsername.trim()
       ? { telegramUsername: parsed.telegramUsername.trim() }
+      : {}),
+    ...(typeof parsed.telegramLinkedAt === "string" &&
+    parsed.telegramLinkedAt.trim()
+      ? { telegramLinkedAt: parsed.telegramLinkedAt.trim() }
       : {}),
     initialized: Boolean(parsed.initialized),
     contractId,
@@ -508,8 +539,17 @@ export function createSpendEscalation(
     amountXlm: number;
     memo: string;
     reason: string;
+    agentIntent?: string;
+    riskBadge?: string;
+    riskTag?: string;
+    velocityCount?: number;
+    velocityWindowSec?: number;
     errorCode?: number;
     errorName?: string;
+    status?: EscalationStatus;
+    resolvedAt?: string;
+    resolvedBy?: EscalationResolutionSource;
+    txHash?: string;
   },
 ): SpendEscalation {
   const nowMs = Date.now();
@@ -526,11 +566,23 @@ export function createSpendEscalation(
     amountXlm: input.amountXlm,
     memo: input.memo,
     reason: input.reason,
+    ...(input.agentIntent ? { agentIntent: input.agentIntent } : {}),
+    ...(input.riskBadge ? { riskBadge: input.riskBadge } : {}),
+    ...(input.riskTag ? { riskTag: input.riskTag } : {}),
+    ...(input.velocityCount !== undefined
+      ? { velocityCount: input.velocityCount }
+      : {}),
+    ...(input.velocityWindowSec !== undefined
+      ? { velocityWindowSec: input.velocityWindowSec }
+      : {}),
     ...(input.errorCode !== undefined ? { errorCode: input.errorCode } : {}),
     ...(input.errorName ? { errorName: input.errorName } : {}),
-    status: "pending",
+    status: input.status ?? "pending",
     createdAt: new Date(nowMs).toISOString(),
     expiresAt: new Date(nowMs + ESCALATION_TTL_MS).toISOString(),
+    ...(input.resolvedAt ? { resolvedAt: input.resolvedAt } : {}),
+    ...(input.resolvedBy ? { resolvedBy: input.resolvedBy } : {}),
+    ...(input.txHash ? { txHash: input.txHash } : {}),
   };
 
   state.escalations.unshift(created);
@@ -540,6 +592,95 @@ export function createSpendEscalation(
   }
   saveState(state);
   return created;
+}
+
+export function listAllWorkspaceStates(contractId: string): WorkspaceState[] {
+  ensureDataDir();
+  const checkedIds = new Set<string>();
+  const results: WorkspaceState[] = [];
+
+  try {
+    const entries = fs.readdirSync(WORKSPACES_DIR, { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith(".json")) {
+        continue;
+      }
+      const wsId = sanitizeWorkspaceId(entry.name.slice(0, -".json".length));
+      if (checkedIds.has(wsId)) {
+        continue;
+      }
+      checkedIds.add(wsId);
+      results.push(loadState(contractId, wsId));
+    }
+  } catch {
+    // Ignore scan errors and check legacy fallback below
+  }
+
+  if (
+    !checkedIds.has(DEFAULT_WORKSPACE_ID) &&
+    fs.existsSync(LEGACY_STATE_FILE_PATH)
+  ) {
+    results.push(loadState(contractId, DEFAULT_WORKSPACE_ID));
+  }
+
+  return results;
+}
+
+export function findWorkspaceByTelegramChatId(
+  contractId: string,
+  chatId: string,
+): { workspaceId: string; state: WorkspaceState } | null {
+  const trimmed = chatId.trim();
+  if (!trimmed) {
+    return null;
+  }
+
+  const matches = listAllWorkspaceStates(contractId).filter(
+    (s) => s.telegramChatId === trimmed,
+  );
+  if (matches.length === 0) {
+    return null;
+  }
+
+  // Prefer the most recently linked (or created) workspace for this Telegram chat
+  matches.sort((a, b) => {
+    const aTime = Date.parse(a.telegramLinkedAt ?? a.bootstrappedAt ?? a.createdAt) || 0;
+    const bTime = Date.parse(b.telegramLinkedAt ?? b.bootstrappedAt ?? b.createdAt) || 0;
+    return bTime - aTime;
+  });
+
+  const latest = matches[0];
+  return { workspaceId: latest.workspaceId, state: latest };
+}
+
+export function findCardById(
+  contractId: string,
+  cardId: number,
+  preferredChatId?: string,
+): { workspaceId: string; state: WorkspaceState; card: StoredCard } | null {
+  if (!Number.isInteger(cardId) || cardId <= 0) {
+    return null;
+  }
+
+  const all = listAllWorkspaceStates(contractId);
+  if (preferredChatId) {
+    const preferred = all.filter((s) => s.telegramChatId === preferredChatId);
+    for (const state of preferred) {
+      const card = state.cards.find((c) => c.id === cardId);
+      if (card) {
+        return { workspaceId: state.workspaceId, state, card };
+      }
+    }
+  }
+
+  for (const state of all) {
+    const card = state.cards.find((c) => c.id === cardId);
+    if (card) {
+      return { workspaceId: state.workspaceId, state, card };
+    }
+  }
+
+  return null;
 }
 
 export function findEscalationById(

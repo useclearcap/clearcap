@@ -29,6 +29,7 @@ import {
   withdrawTreasury,
 } from "./stellar.js";
 import {
+  DEFAULT_VELOCITY_LIMIT_PER_MIN,
   type EscalationResolutionSource,
   type SpendEscalation,
   type StoredCard,
@@ -39,7 +40,9 @@ import {
   ensureDataDir,
   expireStaleEscalations,
   findCardByApiKey,
+  findCardById,
   findEscalationById,
+  findWorkspaceByTelegramChatId,
   generateCardApiKey,
   inferWorkspaceIdentity,
   loadState,
@@ -52,15 +55,27 @@ import {
   type TelegramUpdate,
   answerTelegramCallbackQuery,
   editEscalationResolutionMessage,
+  editTelegramMessageHtml,
   escapeHtml,
+  formatStellarExpertAnchor,
   getTelegramBotUsername,
   getTelegramDeepLinkUrl,
   initTelegramBot,
   isTelegramConfigured,
   sendEscalationAlert,
+  sendRunawayAutoFreezeAlert,
   sendTelegramMessage,
   verifyTelegramWebhookSecret,
 } from "./telegram.js";
+import {
+  checkVelocityBeforeCharge,
+  clearCardVelocity,
+  computeRiskMetadata,
+  getRecentChargeCount,
+  recordChargeAttempt,
+  removeChargeAttempt,
+  sanitizeAgentIntent,
+} from "./velocity.js";
 
 // Ensure ephemeral cloud containers start with a valid data directory
 ensureDataDir();
@@ -180,6 +195,8 @@ const ESCALATABLE_POLICY_ERROR_CODES = new Set<number>([
 type EscalationAction = "approve" | "deny" | "freeze";
 
 const resolvingEscalations = new Set<string>();
+const autoFreezingCards = new Set<number>();
+const unfreezingCards = new Set<number>();
 
 function dispatchEscalationIfEligible(input: {
   workspaceId: string;
@@ -190,14 +207,22 @@ function dispatchEscalationIfEligible(input: {
   payTo: string;
   endpoint: string;
   amountXlm: number;
+  perTxLimitXlm?: number;
   memo: string;
   reason: string;
+  agentIntent?: string;
   errorCode: number;
   errorName: string;
 }): SpendEscalation | null {
   if (!ESCALATABLE_POLICY_ERROR_CODES.has(input.errorCode)) {
     return null;
   }
+
+  const riskMeta = computeRiskMetadata({
+    errorCode: input.errorCode,
+    amountXlm: input.amountXlm,
+    perTxLimitXlm: input.perTxLimitXlm,
+  });
 
   const state = loadState(CONTRACT_ID, input.workspaceId);
   expireStaleEscalations(state);
@@ -211,6 +236,9 @@ function dispatchEscalationIfEligible(input: {
     amountXlm: input.amountXlm,
     memo: input.memo,
     reason: input.reason,
+    agentIntent: input.agentIntent,
+    riskBadge: riskMeta.riskBadge,
+    riskTag: riskMeta.riskTag,
     errorCode: input.errorCode,
     errorName: input.errorName,
   });
@@ -234,6 +262,149 @@ function dispatchEscalationIfEligible(input: {
   return escalation;
 }
 
+async function triggerVelocityCircuitBreaker(input: {
+  workspaceId: string;
+  card: StoredCard;
+  vendorName: string;
+  vendorId?: string;
+  payTo: string;
+  endpoint: string;
+  amountXlm: number;
+  memo: string;
+  agentIntent?: string;
+  attemptCount: number;
+  elapsedSec: number;
+  velocityLimit: number;
+}) {
+  const reason = `Runaway velocity loop detected: ${input.attemptCount} charges in ${input.elapsedSec}s`;
+  const riskMeta = computeRiskMetadata({
+    amountXlm: input.amountXlm,
+    velocityTripped: true,
+    attemptCount: input.attemptCount,
+  });
+
+  let freezeTxHash: string | undefined;
+  let alreadyFreezing = false;
+
+  if (!autoFreezingCards.has(input.card.id)) {
+    autoFreezingCards.add(input.card.id);
+    try {
+      const frozenRes = await setCardFrozen(
+        input.card.id,
+        true,
+        input.workspaceId,
+      );
+      freezeTxHash = frozenRes.txHash;
+    } finally {
+      autoFreezingCards.delete(input.card.id);
+    }
+  } else {
+    alreadyFreezing = true;
+  }
+
+  const freshState = loadState(CONTRACT_ID, input.workspaceId);
+  const targetCard = freshState.cards.find((c) => c.id === input.card.id);
+  if (targetCard) {
+    targetCard.frozen = true;
+  }
+  saveState(freshState);
+
+  const verificationTrace: VerificationTrace = {
+    challengeStatus: 402,
+    payTo: input.payTo,
+    amountXlm: input.amountXlm,
+    contractId: CONTRACT_ID,
+    policyResult: "BLOCKED",
+    errorCode: 7,
+    errorName: "RUNAWAY_VELOCITY",
+    reason,
+    ...(freezeTxHash
+      ? {
+          txHash: freezeTxHash,
+          explorerUrl: `https://stellar.expert/explorer/testnet/tx/${freezeTxHash}`,
+        }
+      : {}),
+  };
+
+  const ledgerEntry = appendLedgerEntry(freshState, {
+    type: "blocked_fraud",
+    status: "blocked",
+    cardId: input.card.id,
+    cardLabel: input.card.label,
+    vendorId: input.vendorId,
+    vendorName: input.vendorName,
+    amountXlm: input.amountXlm,
+    memo: input.memo,
+    txHash: freezeTxHash,
+    errorCode: 7,
+    errorName: "RUNAWAY_VELOCITY",
+    blockedReason: reason,
+    riskTag: riskMeta.riskTag,
+    riskBadge: riskMeta.riskBadge,
+    agentIntent: input.agentIntent,
+    verificationTrace,
+  });
+
+  const escalation = createSpendEscalation(freshState, {
+    cardId: input.card.id,
+    agentName: input.card.label,
+    vendor: input.vendorName,
+    vendorId: input.vendorId,
+    payTo: input.payTo,
+    endpoint: input.endpoint,
+    amountXlm: input.amountXlm,
+    memo: input.memo,
+    reason,
+    agentIntent: input.agentIntent,
+    riskBadge: riskMeta.riskBadge,
+    riskTag: riskMeta.riskTag,
+    velocityCount: input.attemptCount,
+    velocityWindowSec: input.elapsedSec,
+    errorCode: 7,
+    errorName: "RUNAWAY_VELOCITY",
+    status: "frozen_vault",
+    resolvedAt: new Date().toISOString(),
+    resolvedBy: "velocity_guard",
+    txHash: freezeTxHash,
+  });
+
+  const chatId = freshState.telegramChatId;
+  if (chatId && freezeTxHash && !alreadyFreezing) {
+    void sendRunawayAutoFreezeAlert({
+      chatId,
+      companyName: freshState.companyName,
+      cardId: input.card.id,
+      cardLabel: input.card.label,
+      attemptCount: input.attemptCount,
+      elapsedSec: input.elapsedSec,
+      velocityLimit: input.velocityLimit,
+      riskBadge: riskMeta.riskBadge,
+      agentIntent: input.agentIntent,
+      freezeTxHash,
+    })
+      .then((messageId) => {
+        if (!messageId) return;
+        const latest = loadState(CONTRACT_ID, input.workspaceId);
+        const match = latest.escalations.find((e) => e.id === escalation.id);
+        if (match) {
+          match.telegramMessageId = messageId;
+          saveState(latest);
+        }
+      })
+      .catch(() => undefined);
+  }
+
+  return {
+    reason,
+    riskTag: riskMeta.riskTag,
+    riskBadge: riskMeta.riskBadge,
+    freezeTxHash: freezeTxHash ?? null,
+    verificationTrace,
+    ledgerEntry,
+    escalation,
+  };
+}
+
 function buildEscalationsPayload(workspaceId: string) {
   const safeWorkspaceId = sanitizeWorkspaceId(workspaceId);
   const state = loadState(CONTRACT_ID, safeWorkspaceId);
@@ -248,6 +419,13 @@ function buildEscalationsPayload(workspaceId: string) {
     companyName: state.companyName,
     escalations: state.escalations,
     pendingCount,
+    cardsSummary: state.cards.map((c) => ({
+      id: c.id,
+      label: c.label,
+      frozen: c.frozen,
+      velocityLimitPerMin:
+        c.velocityLimitPerMin || DEFAULT_VELOCITY_LIMIT_PER_MIN,
+    })),
     telegram: {
       configured: isTelegramConfigured(),
       connected: Boolean(state.telegramChatId),
@@ -413,12 +591,14 @@ async function resolveWorkspaceEscalation(input: {
 }
 
 async function handleTelegramUpdate(update: TelegramUpdate): Promise<void> {
-  // 1. Handle /start <workspaceId> pairing commands
+  // 1. Handle slash commands (/start, /status, /panic, /unfreeze, /help)
   if (update.message?.text) {
     const chatId = String(update.message.chat.id);
     const text = update.message.text.trim();
-    const startMatch = text.match(/^\/start(?:@\w+)?(?:\s+([a-zA-Z0-9_-]{1,80}))?$/i);
 
+    const startMatch = text.match(
+      /^\/start(?:@\w+)?(?:\s+([a-zA-Z0-9_-]{1,80}))?$/i,
+    );
     if (startMatch) {
       const rawWorkspaceId = startMatch[1];
       if (!rawWorkspaceId) {
@@ -432,6 +612,7 @@ async function handleTelegramUpdate(update: TelegramUpdate): Promise<void> {
       const workspaceId = sanitizeWorkspaceId(rawWorkspaceId);
       const state = loadState(CONTRACT_ID, workspaceId);
       state.telegramChatId = chatId;
+      state.telegramLinkedAt = new Date().toISOString();
       const username =
         update.message.from?.username?.trim() ||
         update.message.from?.first_name?.trim() ||
@@ -445,13 +626,189 @@ async function handleTelegramUpdate(update: TelegramUpdate): Promise<void> {
 
       await sendTelegramMessage(
         chatId,
-        `✅ ClearCap Guard linked to workspace <b>${escapeHtml(state.companyName)}</b>. You will receive live alerts with instant override &amp; on-chain freeze controls whenever an AI agent violates a spend rule.`,
+        `✅ ClearCap Guard linked to workspace <b>${escapeHtml(state.companyName)}</b>. You will receive live alerts with instant override &amp; on-chain freeze controls whenever an AI agent violates a spend rule.\n\nType /status, /panic, /unfreeze, or /help anytime.`,
       );
       return;
     }
+
+    if (/^\/help(?:@\w+)?(?:\s.*)?$/i.test(text)) {
+      await sendTelegramMessage(
+        chatId,
+        [
+          `🛡️ <b>ClearCap Guard — Pocket CFO Commands</b>`,
+          ``,
+          `/status — Live Stellar Testnet treasury balance, active vs. frozen cards, today's spend &amp; pending escalations`,
+          `/panic — Emergency kill-switch: freeze every active Spend Card on-chain immediately`,
+          `/unfreeze — Select any frozen Spend Card to restore on-chain`,
+          `/help — Show this command reference`,
+          ``,
+          `<i>Policy breaches &amp; runaway velocity loops also push real-time alerts with 1-tap Override, Deny, Freeze, and Unfreeze controls.</i>`,
+        ].join("\n"),
+      );
+      return;
+    }
+
+    const isStatus = /^\/status(?:@\w+)?(?:\s.*)?$/i.test(text);
+    const isPanic = /^\/panic(?:@\w+)?(?:\s.*)?$/i.test(text);
+    const isUnfreeze = /^\/unfreeze(?:@\w+)?(?:\s.*)?$/i.test(text);
+
+    if (isStatus || isPanic || isUnfreeze) {
+      const linked = findWorkspaceByTelegramChatId(CONTRACT_ID, chatId);
+      if (!linked) {
+        await sendTelegramMessage(
+          chatId,
+          `⚠️ No ClearCap workspace is linked to this chat yet.\n\nOpen your ClearCap dashboard → click <b>Guard &amp; Approvals</b> → tap <b>Open in Telegram</b> to pair in 5 seconds.`,
+        );
+        return;
+      }
+
+      if (isStatus) {
+        try {
+          const full = await buildFullState(linked.workspaceId);
+          const activeCards = full.cards.filter((c) => !c.frozen);
+          const frozenCards = full.cards.filter((c) => c.frozen);
+          const spentTodayTotal = roundXlm(
+            full.cards.reduce((sum, c) => sum + c.spentTodayXlm, 0),
+          );
+          const cardLines =
+            full.cards.length === 0
+              ? ["<i>No Spend Cards issued yet.</i>"]
+              : full.cards.map((c) => {
+                  const dot = c.frozen ? "🔴 Frozen" : "🟢 Active";
+                  const vel =
+                    c.velocityLimitPerMin || DEFAULT_VELOCITY_LIMIT_PER_MIN;
+                  return `• <b>${escapeHtml(c.label)}</b> (#${c.id}) — ${dot} · ${c.spentTodayXlm.toFixed(2)}/${c.dailyLimitXlm.toFixed(2)} XLM today · ${vel}/min cap`;
+                });
+
+          await sendTelegramMessage(
+            chatId,
+            [
+              `📊 <b>ClearCap Pocket CFO — ${escapeHtml(full.companyName)}</b>`,
+              ``,
+              `<b>Vault Balance:</b> ${full.treasuryBalanceXlm.toFixed(2)} XLM`,
+              `<b>Spend Cards:</b> ${activeCards.length} active · ${frozenCards.length} frozen`,
+              `<b>Today's Card Spend:</b> ${spentTodayTotal.toFixed(2)} XLM`,
+              `<b>Pending Escalations:</b> ${full.pendingEscalationsCount}`,
+              ``,
+              ...cardLines,
+            ].join("\n"),
+          );
+        } catch (err) {
+          await sendTelegramMessage(
+            chatId,
+            `❌ Could not fetch live workspace status: ${escapeHtml(formatError(err))}`,
+          );
+        }
+        return;
+      }
+
+      if (isPanic) {
+        const current = loadState(CONTRACT_ID, linked.workspaceId);
+        const activeCards = current.cards.filter((c) => !c.frozen);
+        if (activeCards.length === 0) {
+          await sendTelegramMessage(
+            chatId,
+            `ℹ️ All Spend Cards in <b>${escapeHtml(current.companyName)}</b> are already frozen on-chain.`,
+          );
+          return;
+        }
+
+        await sendTelegramMessage(
+          chatId,
+          `🚨 <b>Emergency Kill-Switch Triggered</b> — freezing ${activeCards.length} active Spend Card${activeCards.length === 1 ? "" : "s"} on Stellar Testnet...`,
+        );
+
+        const frozenResults: Array<{
+          cardId: number;
+          label: string;
+          txHash?: string;
+          error?: string;
+        }> = [];
+
+        for (const card of activeCards) {
+          try {
+            const { txHash } = await setCardFrozen(
+              card.id,
+              true,
+              linked.workspaceId,
+            );
+            const latest = loadState(CONTRACT_ID, linked.workspaceId);
+            const target = latest.cards.find((c) => c.id === card.id);
+            if (target) {
+              target.frozen = true;
+              saveState(latest);
+            }
+            frozenResults.push({ cardId: card.id, label: card.label, txHash });
+          } catch (err) {
+            frozenResults.push({
+              cardId: card.id,
+              label: card.label,
+              error: formatError(err),
+            });
+          }
+        }
+
+        const resultLines = frozenResults.map((r) =>
+          r.txHash
+            ? `• <b>${escapeHtml(r.label)}</b> (#${r.cardId}) — ${formatStellarExpertAnchor(r.txHash)}`
+            : `• <b>${escapeHtml(r.label)}</b> (#${r.cardId}) — ❌ ${escapeHtml(r.error ?? "Failed")}`,
+        );
+
+        const unfreezeButtons = frozenResults
+          .filter((r) => Boolean(r.txHash))
+          .map((r) => [
+            {
+              text: `🔓 Unfreeze ${r.label}`,
+              callback_data: `unfreeze:${r.cardId}`,
+            },
+          ]);
+
+        await sendTelegramMessage(
+          chatId,
+          [
+            `🛑 <b>Panic Complete — Cards Frozen On-Chain</b>`,
+            `<b>Workspace:</b> ${escapeHtml(current.companyName)}`,
+            ``,
+            ...resultLines,
+          ].join("\n"),
+          unfreezeButtons.length > 0
+            ? { reply_markup: { inline_keyboard: unfreezeButtons } }
+            : undefined,
+        );
+        return;
+      }
+
+      if (isUnfreeze) {
+        const current = loadState(CONTRACT_ID, linked.workspaceId);
+        const frozenCards = current.cards.filter((c) => c.frozen);
+        if (frozenCards.length === 0) {
+          await sendTelegramMessage(
+            chatId,
+            `✅ All Spend Cards in <b>${escapeHtml(current.companyName)}</b> are currently active — nothing to unfreeze.`,
+          );
+          return;
+        }
+
+        await sendTelegramMessage(
+          chatId,
+          `🔓 <b>Restore Frozen Spend Cards (${escapeHtml(current.companyName)})</b>\n\nSelect a card below to unfreeze it on Stellar Testnet and reset its velocity window:`,
+          {
+            reply_markup: {
+              inline_keyboard: frozenCards.map((c) => [
+                {
+                  text: `🔓 Unfreeze ${c.label} (#${c.id})`,
+                  callback_data: `unfreeze:${c.id}`,
+                },
+              ]),
+            },
+          },
+        );
+        return;
+      }
+    }
   }
 
-  // 2. Handle inline governance buttons (approve:<id>, deny:<id>, freeze:<id>)
+  // 2. Handle inline governance buttons (approve:<id>, deny:<id>, freeze:<id>, unfreeze:<cardId>)
   const cq = update.callback_query;
   if (!cq?.data) {
     return;
@@ -463,7 +820,119 @@ async function handleTelegramUpdate(update: TelegramUpdate): Promise<void> {
     return;
   }
 
-  const [rawAction, escalationId] = parts;
+  const [rawAction, targetId] = parts;
+  const callbackChatId = cq.message?.chat?.id
+    ? String(cq.message.chat.id)
+    : null;
+
+  if (rawAction === "unfreeze") {
+    const cardId = Number(targetId);
+    if (!Number.isInteger(cardId) || cardId <= 0) {
+      await answerTelegramCallbackQuery(cq.id, "Invalid Spend Card ID.", true);
+      return;
+    }
+
+    const foundCard = findCardById(
+      CONTRACT_ID,
+      cardId,
+      callbackChatId ?? undefined,
+    );
+    if (!foundCard) {
+      await answerTelegramCallbackQuery(
+        cq.id,
+        `Spend Card #${cardId} was not found (workspace may have been reset).`,
+        true,
+      );
+      return;
+    }
+
+    if (
+      foundCard.state.telegramChatId &&
+      callbackChatId &&
+      foundCard.state.telegramChatId !== callbackChatId
+    ) {
+      await answerTelegramCallbackQuery(
+        cq.id,
+        "Unauthorized chat for this workspace.",
+        true,
+      );
+      return;
+    }
+
+    if (unfreezingCards.has(cardId)) {
+      await answerTelegramCallbackQuery(
+        cq.id,
+        "Unfreezing card on Stellar Testnet...",
+      );
+      return;
+    }
+
+    if (!foundCard.card.frozen) {
+      clearCardVelocity(cardId);
+      await answerTelegramCallbackQuery(cq.id, "Card is already active.");
+      if (callbackChatId && cq.message?.message_id) {
+        await editTelegramMessageHtml(
+          callbackChatId,
+          cq.message.message_id,
+          `✅ <b>Card Already Active</b>\n\n<b>Card:</b> ${escapeHtml(foundCard.card.label)} (Card #${cardId})\n<b>Workspace:</b> ${escapeHtml(foundCard.state.companyName)}`,
+        );
+      }
+      return;
+    }
+
+    await answerTelegramCallbackQuery(
+      cq.id,
+      `Unfreezing ${foundCard.card.label} on Stellar Testnet...`,
+    );
+
+    unfreezingCards.add(cardId);
+    try {
+      const { txHash } = await setCardFrozen(
+        cardId,
+        false,
+        foundCard.workspaceId,
+      );
+      clearCardVelocity(cardId);
+
+      const latest = loadState(CONTRACT_ID, foundCard.workspaceId);
+      const card = latest.cards.find((c) => c.id === cardId);
+      if (card) {
+        card.frozen = false;
+        saveState(latest);
+      }
+
+      const confirmHtml = [
+        `✅ <b>Card Unfrozen On-Chain</b>`,
+        ``,
+        `<b>Card:</b> ${escapeHtml(foundCard.card.label)} (Card #${cardId})`,
+        `<b>Workspace:</b> ${escapeHtml(latest.companyName)}`,
+        `<b>Velocity Window:</b> Reset`,
+        `<b>On-Chain Proof:</b> ${formatStellarExpertAnchor(txHash)}`,
+      ].join("\n");
+
+      if (callbackChatId && cq.message?.message_id) {
+        await editTelegramMessageHtml(
+          callbackChatId,
+          cq.message.message_id,
+          confirmHtml,
+        );
+      } else if (callbackChatId) {
+        await sendTelegramMessage(callbackChatId, confirmHtml);
+      }
+    } catch (err) {
+      if (callbackChatId) {
+        await sendTelegramMessage(
+          callbackChatId,
+          `❌ <b>Unfreeze Failed</b>\n\n${escapeHtml(formatError(err))}`,
+        );
+      }
+    } finally {
+      unfreezingCards.delete(cardId);
+    }
+    return;
+  }
+
+  const escalationId = targetId;
   if (
     rawAction !== "approve" &&
     rawAction !== "deny" &&
@@ -484,9 +953,6 @@ async function handleTelegramUpdate(update: TelegramUpdate): Promise<void> {
     return;
   }
 
-  const callbackChatId = cq.message?.chat?.id
-    ? String(cq.message.chat.id)
-    : null;
   if (
     found.state.telegramChatId &&
     callbackChatId &&
@@ -910,6 +1376,7 @@ app.post("/api/workspace/bootstrap", async (req: Request, res: Response) => {
       allowedVendorIds: starterAllowedVendors,
       expiresAt: cardRes.expiresAt,
       frozen: false,
+      velocityLimitPerMin: DEFAULT_VELOCITY_LIMIT_PER_MIN,
       issuedTxHash: cardRes.txHash,
       createdAt: nowIso,
     };
@@ -962,6 +1429,9 @@ app.post("/api/workspace/reset", async (req: Request, res: Response) => {
     const workspaceId = getRequestWorkspaceId(req);
     const existing = loadState(CONTRACT_ID, workspaceId);
     const cardIdsToRemove = existing.cards.map((c) => c.id);
+    for (const cid of cardIdsToRemove) {
+      clearCardVelocity(cid);
+    }
 
     resetWorkspaceKeys(workspaceId, cardIdsToRemove);
     resetState(CONTRACT_ID, workspaceId);
@@ -1103,6 +1573,7 @@ app.post("/api/cards", async (req: Request, res: Response) => {
       allowedVendorIds,
       expiresAt: issued.expiresAt,
       frozen: false,
+      velocityLimitPerMin: DEFAULT_VELOCITY_LIMIT_PER_MIN,
       issuedTxHash: issued.txHash,
       createdAt: new Date().toISOString(),
     };
@@ -1139,6 +1610,9 @@ app.post("/api/cards/:id/freeze", async (req: Request, res: Response) => {
     }
 
     const { txHash } = await setCardFrozen(cardId, frozen, workspaceId);
+    if (!frozen) {
+      clearCardVelocity(cardId);
+    }
     const state = loadState(CONTRACT_ID, workspaceId);
     const card = state.cards.find((c) => c.id === cardId);
     if (card) {
@@ -1151,6 +1625,47 @@ app.post("/api/cards/:id/freeze", async (req: Request, res: Response) => {
       ok: true,
       cardId,
       frozen,
+      txHash,
+      state: fullState,
+    });
+  } catch (err) {
+    res.status(400).json({ error: formatError(err) });
+  }
+});
+
+app.post("/api/cards/:id/unfreeze", async (req: Request, res: Response) => {
+  try {
+    const workspaceId = getRequestWorkspaceId(req);
+    const cardId = Number(req.params.id);
+    if (!Number.isInteger(cardId) || cardId <= 0) {
+      res.status(400).json({ error: "Invalid card ID." });
+      return;
+    }
+
+    const existingState = loadState(CONTRACT_ID, workspaceId);
+    if (!existingState.cards.some((c) => c.id === cardId)) {
+      res.status(404).json({
+        error: `Spend Card #${cardId} not found in this workspace.`,
+      });
+      return;
+    }
+
+    const { txHash } = await setCardFrozen(cardId, false, workspaceId);
+    clearCardVelocity(cardId);
+
+    const state = loadState(CONTRACT_ID, workspaceId);
+    const card = state.cards.find((c) => c.id === cardId);
+    if (card) {
+      card.frozen = false;
+      saveState(state);
+    }
+
+    const fullState = await buildFullState(workspaceId);
+    res.json({
+      ok: true,
+      cardId,
+      frozen: false,
+      velocityReset: true,
       txHash,
       state: fullState,
     });
@@ -1267,6 +1782,7 @@ app.post("/api/cards/:id/charge", async (req: Request, res: Response) => {
       typeof req.body?.memo === "string" && req.body.memo.trim()
         ? req.body.memo.trim()
         : `${vendor.name} charge`;
+    const agentIntent = sanitizeAgentIntent(req.body?.agentIntent);
 
     const existingState = loadState(CONTRACT_ID, workspaceId);
     const card = existingState.cards.find((c) => c.id === cardId);
@@ -1275,6 +1791,8 @@ app.post("/api/cards/:id/charge", async (req: Request, res: Response) => {
       return;
     }
     const cardLabel = card.label;
+    const velocityLimit =
+      card.velocityLimitPerMin || DEFAULT_VELOCITY_LIMIT_PER_MIN;
 
     // Step 1: Call the live HTTP 402 vendor paywall without PAYMENT-SIGNATURE
     const vendorUrl = `http://127.0.0.1:${PORT}/api/vendors/${encodeURIComponent(vendor.id)}/service`;
@@ -1312,15 +1830,80 @@ app.post("/api/cards/:id/charge", async (req: Request, res: Response) => {
       vendorName: string;
     };
 
+    // Step 1.5: Velocity Guard — Autonomous Runaway Loop Circuit Breaker
+    let recordedAttemptTs: number | null = null;
+    if (!card.frozen) {
+      const velocityCheck = checkVelocityBeforeCharge(cardId, velocityLimit);
+      if (velocityCheck.tripped) {
+        const tripped = await triggerVelocityCircuitBreaker({
+          workspaceId,
+          card,
+          vendorName: vendor.name,
+          vendorId: vendor.id,
+          payTo: x402Challenge.payTo,
+          endpoint: `/api/vendors/${vendor.id}/service`,
+          amountXlm: x402Challenge.amountXlm,
+          memo,
+          agentIntent,
+          attemptCount: velocityCheck.attemptCount,
+          elapsedSec: velocityCheck.elapsedSec,
+          velocityLimit: velocityCheck.limit,
+        });
+
+        const fullState = await buildFullState(workspaceId);
+        res.status(429).json({
+          ok: false,
+          blocked: true,
+          velocityTripped: true,
+          autoFrozen: true,
+          reason: tripped.reason,
+          errorCode: 7,
+          errorName: "RUNAWAY_VELOCITY",
+          riskTag: tripped.riskTag,
+          riskBadge: tripped.riskBadge,
+          agentIntent: agentIntent ?? null,
+          freezeTxHash: tripped.freezeTxHash,
+          txHash: tripped.freezeTxHash ?? undefined,
+          escalationId: tripped.escalation.id,
+          escalation: tripped.escalation,
+          x402Challenge,
+          verificationTrace: tripped.verificationTrace,
+          ledgerEntry: tripped.ledgerEntry,
+          state: fullState,
+        });
+        return;
+      }
+
+      recordedAttemptTs = recordChargeAttempt(cardId).timestamp;
+    }
+
     // Step 2: Enforce card policy & settle directly through Soroban spend_vault
-    const spendResult = await executeCardSpend(
-      cardId,
-      x402Challenge.payTo,
-      x402Challenge.amountXlm,
-      memo,
-    );
+    let spendResult: Awaited<ReturnType<typeof executeCardSpend>>;
+    try {
+      spendResult = await executeCardSpend(
+        cardId,
+        x402Challenge.payTo,
+        x402Challenge.amountXlm,
+        memo,
+      );
+    } catch (spendErr) {
+      if (recordedAttemptTs !== null) {
+        removeChargeAttempt(cardId, recordedAttemptTs);
+      }
+      throw spendErr;
+    }
 
     if (!spendResult.ok) {
+      if (recordedAttemptTs !== null) {
+        removeChargeAttempt(cardId, recordedAttemptTs);
+      }
+
+      const riskMeta = computeRiskMetadata({
+        errorCode: spendResult.errorCode,
+        amountXlm: x402Challenge.amountXlm,
+        perTxLimitXlm: card.perTxLimitXlm,
+      });
+
       const verificationTrace: VerificationTrace = {
         challengeStatus: 402,
         payTo: x402Challenge.payTo,
@@ -1345,6 +1928,9 @@ app.post("/api/cards/:id/charge", async (req: Request, res: Response) => {
         errorCode: spendResult.errorCode,
         errorName: spendResult.errorName,
         blockedReason: spendResult.blockedReason,
+        riskTag: riskMeta.riskTag,
+        riskBadge: riskMeta.riskBadge,
+        agentIntent,
         verificationTrace,
       });
 
@@ -1357,8 +1943,10 @@ app.post("/api/cards/:id/charge", async (req: Request, res: Response) => {
         payTo: x402Challenge.payTo,
         endpoint: `/api/vendors/${vendor.id}/service`,
         amountXlm: x402Challenge.amountXlm,
+        perTxLimitXlm: card.perTxLimitXlm,
         memo,
         reason: spendResult.blockedReason,
+        agentIntent,
         errorCode: spendResult.errorCode,
         errorName: spendResult.errorName,
       });
@@ -1370,6 +1958,9 @@ app.post("/api/cards/:id/charge", async (req: Request, res: Response) => {
         reason: spendResult.blockedReason,
         errorCode: spendResult.errorCode,
         errorName: spendResult.errorName,
+        riskTag: riskMeta.riskTag,
+        riskBadge: riskMeta.riskBadge,
+        agentIntent: agentIntent ?? null,
         escalationId: escalation?.id ?? null,
         escalation,
         x402Challenge,
@@ -1435,6 +2026,7 @@ app.post("/api/cards/:id/charge", async (req: Request, res: Response) => {
       vendorName: vendor.name,
       amountXlm: x402Challenge.amountXlm,
       memo,
+      agentIntent,
       txHash: spendResult.txHash,
       receiptId: spendResult.receiptId,
       verificationTrace,
@@ -1446,6 +2038,7 @@ app.post("/api/cards/:id/charge", async (req: Request, res: Response) => {
       blocked: false,
       txHash: spendResult.txHash,
       receiptId: spendResult.receiptId,
+      agentIntent: agentIntent ?? null,
       x402Challenge,
       paymentResponse: unlockedJson.paymentResponse ?? null,
       vendorPayload: unlockedJson.data ?? null,
@@ -1459,11 +2052,11 @@ app.post("/api/cards/:id/charge", async (req: Request, res: Response) => {
 });
 
 // -----------------------------------------------------------------------------
-// External AI Agent x402 Proxy Gateway (Scoped Per-Card API Key)
+// External AI Agent x402 Proxy Gateway & Live HTTP MCP Server
 // -----------------------------------------------------------------------------
 
 function extractCardApiKey(req: Request): string | null {
-  const direct = req.header("x-clearcap-key");
+  const direct = req.header("x-clearcap-key") || req.header("x-agent-key");
   if (direct && direct.trim()) {
     return direct.trim();
   }
@@ -1531,13 +2124,333 @@ async function parseUpstreamResponse(res: globalThis.Response): Promise<unknown>
   }
 }
 
+async function executeExternalAgentX402(input: {
+  req: Request;
+  workspaceId: string;
+  card: StoredCard;
+  rawTargetUrl: string;
+  rawMethod: "GET" | "POST";
+  upstreamBodyObj?: unknown;
+  memo?: string;
+  agentIntent?: string;
+}): Promise<{ statusCode: number; payload: Record<string, unknown> }> {
+  const { req, workspaceId, card, rawTargetUrl, rawMethod, agentIntent } = input;
+
+  let resolvedUrl: string;
+  try {
+    resolvedUrl = resolveProxyTargetUrl(rawTargetUrl, req);
+  } catch (urlErr) {
+    return {
+      statusCode: 400,
+      payload: { ok: false, error: formatError(urlErr) },
+    };
+  }
+
+  const upstreamBody =
+    rawMethod === "POST" && input.upstreamBodyObj !== undefined
+      ? JSON.stringify(input.upstreamBodyObj)
+      : rawMethod === "POST"
+        ? JSON.stringify({})
+        : undefined;
+
+  // Step 1: Initial upstream call to targetUrl
+  const initialRes = await fetch(resolvedUrl, {
+    method: rawMethod,
+    headers:
+      rawMethod === "POST" ? { "Content-Type": "application/json" } : undefined,
+    body: upstreamBody,
+  });
+
+  if (initialRes.status !== 402) {
+    const passthroughBody = await parseUpstreamResponse(initialRes);
+    return {
+      statusCode: 200,
+      payload: {
+        ok: initialRes.ok,
+        passthrough: true,
+        status: initialRes.status,
+        vendorResponse: passthroughBody,
+        verificationTrace: null,
+      },
+    };
+  }
+
+  // Step 2: Parse PAYMENT-REQUIRED challenge header (or 402 JSON fallback)
+  const paymentRequiredHeader = initialRes.headers.get("PAYMENT-REQUIRED");
+  const challengeBody = (await parseUpstreamResponse(initialRes)) as {
+    paymentRequired?: Record<string, unknown>;
+  };
+
+  let challengeObj: Record<string, unknown> | null = null;
+  if (paymentRequiredHeader) {
+    const trimmed = paymentRequiredHeader.trim();
+    const decoded = trimmed.startsWith("{")
+      ? trimmed
+      : Buffer.from(trimmed, "base64").toString("utf8");
+    challengeObj = JSON.parse(decoded) as Record<string, unknown>;
+  } else if (
+    challengeBody &&
+    typeof challengeBody === "object" &&
+    challengeBody.paymentRequired
+  ) {
+    challengeObj = challengeBody.paymentRequired;
+  }
+
+  if (!challengeObj || typeof challengeObj.payTo !== "string") {
+    return {
+      statusCode: 502,
+      payload: {
+        ok: false,
+        error:
+          "Upstream 402 response did not include a valid PAYMENT-REQUIRED payTo address.",
+      },
+    };
+  }
+
+  const payTo = challengeObj.payTo.trim();
+  const rawAmountXlm = Number(challengeObj.amountXlm ?? challengeObj.amount);
+  if (!Number.isFinite(rawAmountXlm) || rawAmountXlm <= 0) {
+    return {
+      statusCode: 502,
+      payload: {
+        ok: false,
+        error:
+          "Upstream 402 PAYMENT-REQUIRED header is missing a valid positive amountXlm.",
+      },
+    };
+  }
+  const amountXlm = roundXlm(rawAmountXlm);
+
+  const matchedVendor = getVendorByAddress(payTo);
+  const vendorName =
+    typeof challengeObj.vendorName === "string" &&
+    challengeObj.vendorName.trim()
+      ? challengeObj.vendorName.trim()
+      : matchedVendor?.name ??
+        `External x402 (${payTo.slice(0, 6)}...${payTo.slice(-4)})`;
+  const memo =
+    typeof input.memo === "string" && input.memo.trim()
+      ? input.memo.trim()
+      : `Agent proxy call → ${vendorName}`;
+
+  // Step 2.5: Velocity Guard — Autonomous Runaway Loop Circuit Breaker
+  const velocityLimit =
+    card.velocityLimitPerMin || DEFAULT_VELOCITY_LIMIT_PER_MIN;
+  let recordedAttemptTs: number | null = null;
+  if (!card.frozen) {
+    const velocityCheck = checkVelocityBeforeCharge(card.id, velocityLimit);
+    if (velocityCheck.tripped) {
+      const tripped = await triggerVelocityCircuitBreaker({
+        workspaceId,
+        card,
+        vendorName,
+        vendorId: matchedVendor?.id,
+        payTo,
+        endpoint: rawTargetUrl,
+        amountXlm,
+        memo,
+        agentIntent,
+        attemptCount: velocityCheck.attemptCount,
+        elapsedSec: velocityCheck.elapsedSec,
+        velocityLimit: velocityCheck.limit,
+      });
+
+      const fullState = await buildFullState(workspaceId);
+      return {
+        statusCode: 429,
+        payload: {
+          ok: false,
+          blocked: true,
+          velocityTripped: true,
+          autoFrozen: true,
+          errorCode: 7,
+          errorName: "RUNAWAY_VELOCITY",
+          riskTag: tripped.riskTag,
+          riskBadge: tripped.riskBadge,
+          agentIntent: agentIntent ?? null,
+          reason: tripped.reason,
+          freezeTxHash: tripped.freezeTxHash,
+          txHash: tripped.freezeTxHash ?? undefined,
+          escalationId: tripped.escalation.id,
+          escalation: tripped.escalation,
+          verificationTrace: tripped.verificationTrace,
+          ledgerEntry: tripped.ledgerEntry,
+          state: fullState,
+        },
+      };
+    }
+
+    recordedAttemptTs = recordChargeAttempt(card.id).timestamp;
+  }
+
+  // Step 3: Enforce card policy live on Soroban spend_vault
+  let spendResult: Awaited<ReturnType<typeof executeCardSpend>>;
+  try {
+    spendResult = await executeCardSpend(card.id, payTo, amountXlm, memo);
+  } catch (spendErr) {
+    if (recordedAttemptTs !== null) {
+      removeChargeAttempt(card.id, recordedAttemptTs);
+    }
+    throw spendErr;
+  }
+
+  if (!spendResult.ok) {
+    if (recordedAttemptTs !== null) {
+      removeChargeAttempt(card.id, recordedAttemptTs);
+    }
+
+    const riskMeta = computeRiskMetadata({
+      errorCode: spendResult.errorCode,
+      amountXlm,
+      perTxLimitXlm: card.perTxLimitXlm,
+    });
+
+    const verificationTrace: VerificationTrace = {
+      challengeStatus: 402,
+      payTo,
+      amountXlm,
+      contractId: CONTRACT_ID,
+      policyResult: "BLOCKED",
+      errorCode: spendResult.errorCode,
+      errorName: spendResult.errorName,
+      reason: spendResult.blockedReason,
+    };
+
+    const freshState = loadState(CONTRACT_ID, workspaceId);
+    const ledgerEntry = appendLedgerEntry(freshState, {
+      type: "blocked_fraud",
+      status: "blocked",
+      cardId: card.id,
+      cardLabel: card.label,
+      vendorId: matchedVendor?.id,
+      vendorName,
+      amountXlm,
+      memo,
+      errorCode: spendResult.errorCode,
+      errorName: spendResult.errorName,
+      blockedReason: spendResult.blockedReason,
+      riskTag: riskMeta.riskTag,
+      riskBadge: riskMeta.riskBadge,
+      agentIntent,
+      verificationTrace,
+    });
+
+    const escalation = dispatchEscalationIfEligible({
+      workspaceId,
+      cardId: card.id,
+      agentName: card.label,
+      vendor: vendorName,
+      vendorId: matchedVendor?.id,
+      payTo,
+      endpoint: rawTargetUrl,
+      amountXlm,
+      perTxLimitXlm: card.perTxLimitXlm,
+      memo,
+      reason: spendResult.blockedReason,
+      agentIntent,
+      errorCode: spendResult.errorCode,
+      errorName: spendResult.errorName,
+    });
+
+    const fullState = await buildFullState(workspaceId);
+    return {
+      statusCode: 403,
+      payload: {
+        ok: false,
+        blocked: true,
+        errorCode: spendResult.errorCode,
+        errorName: spendResult.errorName,
+        riskTag: riskMeta.riskTag,
+        riskBadge: riskMeta.riskBadge,
+        agentIntent: agentIntent ?? null,
+        reason: spendResult.blockedReason,
+        escalationId: escalation?.id ?? null,
+        escalation,
+        verificationTrace,
+        ledgerEntry,
+        state: fullState,
+      },
+    };
+  }
+
+  // Step 4: Retry upstream targetUrl with PAYMENT-SIGNATURE proof
+  const paymentSig = Buffer.from(
+    JSON.stringify({
+      txHash: spendResult.txHash,
+      cardId: card.id,
+      receiptId: spendResult.receiptId,
+    }),
+    "utf8",
+  ).toString("base64");
+
+  const retryHeaders: Record<string, string> = {
+    "PAYMENT-SIGNATURE": paymentSig,
+  };
+  if (rawMethod === "POST") {
+    retryHeaders["Content-Type"] = "application/json";
+  }
+
+  const unlockedRes = await fetch(resolvedUrl, {
+    method: rawMethod,
+    headers: retryHeaders,
+    body: upstreamBody,
+  });
+
+  const vendorResponse = await parseUpstreamResponse(unlockedRes);
+  const verificationTrace: VerificationTrace = {
+    challengeStatus: 402,
+    payTo,
+    amountXlm,
+    contractId: CONTRACT_ID,
+    policyResult: "APPROVED",
+    txHash: spendResult.txHash,
+    receiptId: spendResult.receiptId,
+    explorerUrl: `https://stellar.expert/explorer/testnet/tx/${spendResult.txHash}`,
+  };
+
+  const freshState = loadState(CONTRACT_ID, workspaceId);
+  const ledgerEntry = appendLedgerEntry(freshState, {
+    type: "settled_spend",
+    status: "settled",
+    cardId: card.id,
+    cardLabel: card.label,
+    vendorId: matchedVendor?.id,
+    vendorName,
+    amountXlm,
+    memo,
+    agentIntent,
+    txHash: spendResult.txHash,
+    receiptId: spendResult.receiptId,
+    verificationTrace,
+  });
+
+  const fullState = await buildFullState(workspaceId);
+  return {
+    statusCode: 200,
+    payload: {
+      ok: true,
+      blocked: false,
+      txHash: spendResult.txHash,
+      receiptId: spendResult.receiptId,
+      paidXlm: amountXlm,
+      agentIntent: agentIntent ?? null,
+      explorerUrl: `https://stellar.expert/explorer/testnet/tx/${spendResult.txHash}`,
+      vendorResponse,
+      verificationTrace,
+      ledgerEntry,
+      state: fullState,
+    },
+  };
+}
+
 app.post("/api/agent/fetch", async (req: Request, res: Response) => {
   try {
     const apiKey = extractCardApiKey(req);
     if (!apiKey) {
       res.status(401).json({
         ok: false,
-        error: "Missing API key. Provide x-clearcap-key or Authorization: Bearer <key>.",
+        error:
+          "Missing API key. Provide x-clearcap-key, x-agent-key, or Authorization: Bearer <key>.",
       });
       return;
     }
@@ -1558,222 +2471,331 @@ app.post("/api/agent/fetch", async (req: Request, res: Response) => {
       return;
     }
 
-    let resolvedUrl: string;
-    try {
-      resolvedUrl = resolveProxyTargetUrl(rawTargetUrl, req);
-    } catch (urlErr) {
-      res.status(400).json({ ok: false, error: formatError(urlErr) });
-      return;
-    }
-
-    const rawMethod = String(req.body?.method ?? (req.body?.body !== undefined ? "POST" : "GET"))
+    const rawMethod = String(
+      req.body?.method ?? (req.body?.body !== undefined ? "POST" : "GET"),
+    )
       .trim()
       .toUpperCase();
     if (rawMethod !== "GET" && rawMethod !== "POST") {
-      res.status(400).json({ ok: false, error: 'method must be "GET" or "POST".' });
+      res
+        .status(400)
+        .json({ ok: false, error: 'method must be "GET" or "POST".' });
       return;
     }
 
-    const upstreamBody =
-      rawMethod === "POST" && req.body?.body !== undefined
-        ? JSON.stringify(req.body.body)
-        : rawMethod === "POST"
-          ? JSON.stringify({})
-          : undefined;
-
-    // Step 1: Initial upstream call to targetUrl
-    const initialRes = await fetch(resolvedUrl, {
-      method: rawMethod,
-      headers:
-        rawMethod === "POST" ? { "Content-Type": "application/json" } : undefined,
-      body: upstreamBody,
+    const agentIntent = sanitizeAgentIntent(req.body?.agentIntent);
+    const result = await executeExternalAgentX402({
+      req,
+      workspaceId,
+      card,
+      rawTargetUrl,
+      rawMethod,
+      upstreamBodyObj: req.body?.body,
+      memo: typeof req.body?.memo === "string" ? req.body.memo : undefined,
+      agentIntent,
     });
 
-    if (initialRes.status !== 402) {
-      const passthroughBody = await parseUpstreamResponse(initialRes);
-      res.status(200).json({
-        ok: initialRes.ok,
-        passthrough: true,
-        status: initialRes.status,
-        vendorResponse: passthroughBody,
-        verificationTrace: null,
-      });
-      return;
-    }
-
-    // Step 2: Parse PAYMENT-REQUIRED challenge header (or 402 JSON fallback)
-    const paymentRequiredHeader = initialRes.headers.get("PAYMENT-REQUIRED");
-    const challengeBody = (await parseUpstreamResponse(initialRes)) as {
-      paymentRequired?: Record<string, unknown>;
-    };
-
-    let challengeObj: Record<string, unknown> | null = null;
-    if (paymentRequiredHeader) {
-      const trimmed = paymentRequiredHeader.trim();
-      const decoded = trimmed.startsWith("{")
-        ? trimmed
-        : Buffer.from(trimmed, "base64").toString("utf8");
-      challengeObj = JSON.parse(decoded) as Record<string, unknown>;
-    } else if (challengeBody && typeof challengeBody === "object" && challengeBody.paymentRequired) {
-      challengeObj = challengeBody.paymentRequired;
-    }
-
-    if (!challengeObj || typeof challengeObj.payTo !== "string") {
-      res.status(502).json({
-        ok: false,
-        error: "Upstream 402 response did not include a valid PAYMENT-REQUIRED payTo address.",
-      });
-      return;
-    }
-
-    const payTo = challengeObj.payTo.trim();
-    const rawAmountXlm = Number(challengeObj.amountXlm ?? challengeObj.amount);
-    if (!Number.isFinite(rawAmountXlm) || rawAmountXlm <= 0) {
-      res.status(502).json({
-        ok: false,
-        error: "Upstream 402 PAYMENT-REQUIRED header is missing a valid positive amountXlm.",
-      });
-      return;
-    }
-    const amountXlm = roundXlm(rawAmountXlm);
-
-    const matchedVendor = getVendorByAddress(payTo);
-    const vendorName =
-      typeof challengeObj.vendorName === "string" && challengeObj.vendorName.trim()
-        ? challengeObj.vendorName.trim()
-        : matchedVendor?.name ?? `External x402 (${payTo.slice(0, 6)}...${payTo.slice(-4)})`;
-    const memo =
-      typeof req.body?.memo === "string" && req.body.memo.trim()
-        ? req.body.memo.trim()
-        : `Agent proxy call → ${vendorName}`;
-
-    // Step 3: Enforce card policy live on Soroban spend_vault
-    const spendResult = await executeCardSpend(card.id, payTo, amountXlm, memo);
-
-    if (!spendResult.ok) {
-      const verificationTrace: VerificationTrace = {
-        challengeStatus: 402,
-        payTo,
-        amountXlm,
-        contractId: CONTRACT_ID,
-        policyResult: "BLOCKED",
-        errorCode: spendResult.errorCode,
-        errorName: spendResult.errorName,
-        reason: spendResult.blockedReason,
-      };
-
-      const freshState = loadState(CONTRACT_ID, workspaceId);
-      const ledgerEntry = appendLedgerEntry(freshState, {
-        type: "blocked_fraud",
-        status: "blocked",
-        cardId: card.id,
-        cardLabel: card.label,
-        vendorId: matchedVendor?.id,
-        vendorName,
-        amountXlm,
-        memo,
-        errorCode: spendResult.errorCode,
-        errorName: spendResult.errorName,
-        blockedReason: spendResult.blockedReason,
-        verificationTrace,
-      });
-
-      const escalation = dispatchEscalationIfEligible({
-        workspaceId,
-        cardId: card.id,
-        agentName: card.label,
-        vendor: vendorName,
-        vendorId: matchedVendor?.id,
-        payTo,
-        endpoint: rawTargetUrl,
-        amountXlm,
-        memo,
-        reason: spendResult.blockedReason,
-        errorCode: spendResult.errorCode,
-        errorName: spendResult.errorName,
-      });
-
-      const fullState = await buildFullState(workspaceId);
-      res.status(403).json({
-        ok: false,
-        blocked: true,
-        errorCode: spendResult.errorCode,
-        errorName: spendResult.errorName,
-        reason: spendResult.blockedReason,
-        escalationId: escalation?.id ?? null,
-        escalation,
-        verificationTrace,
-        ledgerEntry,
-        state: fullState,
-      });
-      return;
-    }
-
-    // Step 4: Retry upstream targetUrl with PAYMENT-SIGNATURE proof
-    const paymentSig = Buffer.from(
-      JSON.stringify({
-        txHash: spendResult.txHash,
-        cardId: card.id,
-        receiptId: spendResult.receiptId,
-      }),
-      "utf8",
-    ).toString("base64");
-
-    const retryHeaders: Record<string, string> = {
-      "PAYMENT-SIGNATURE": paymentSig,
-    };
-    if (rawMethod === "POST") {
-      retryHeaders["Content-Type"] = "application/json";
-    }
-
-    const unlockedRes = await fetch(resolvedUrl, {
-      method: rawMethod,
-      headers: retryHeaders,
-      body: upstreamBody,
-    });
-
-    const vendorResponse = await parseUpstreamResponse(unlockedRes);
-    const verificationTrace: VerificationTrace = {
-      challengeStatus: 402,
-      payTo,
-      amountXlm,
-      contractId: CONTRACT_ID,
-      policyResult: "APPROVED",
-      txHash: spendResult.txHash,
-      receiptId: spendResult.receiptId,
-      explorerUrl: `https://stellar.expert/explorer/testnet/tx/${spendResult.txHash}`,
-    };
-
-    const freshState = loadState(CONTRACT_ID, workspaceId);
-    const ledgerEntry = appendLedgerEntry(freshState, {
-      type: "settled_spend",
-      status: "settled",
-      cardId: card.id,
-      cardLabel: card.label,
-      vendorId: matchedVendor?.id,
-      vendorName,
-      amountXlm,
-      memo,
-      txHash: spendResult.txHash,
-      receiptId: spendResult.receiptId,
-      verificationTrace,
-    });
-
-    const fullState = await buildFullState(workspaceId);
-    res.status(200).json({
-      ok: true,
-      blocked: false,
-      txHash: spendResult.txHash,
-      receiptId: spendResult.receiptId,
-      paidXlm: amountXlm,
-      vendorResponse,
-      verificationTrace,
-      ledgerEntry,
-      state: fullState,
-    });
+    res.status(result.statusCode).json(result.payload);
   } catch (err) {
     res.status(500).json({ ok: false, error: formatError(err) });
   }
+});
+
+// -----------------------------------------------------------------------------
+// Zero-Dependency HTTP MCP Server (JSON-RPC 2.0) — POST /api/mcp
+// -----------------------------------------------------------------------------
+
+const MCP_TOOLS_MANIFEST = [
+  {
+    name: "clearcap_check_budget",
+    description:
+      "Inspect the live Stellar Testnet treasury balance, Spend Card per-tx cap, remaining rolling 24h cap, approved merchants, velocity guard limit, and frozen status.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "clearcap_pay_x402",
+    description:
+      "Execute a policy-enforced HTTP 402 (x402) payment on Stellar Testnet through ClearCap's spend_vault contract, Velocity Guard circuit breaker, and Telegram escalation rail.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: {
+          type: "string",
+          description:
+            "Target HTTP 402 (x402) vendor URL (e.g. https://clearcap-api.onrender.com/api/vendors/cloudcompute/service)",
+        },
+        amount: {
+          type: "number",
+          description: "Optional requested charge amount in XLM",
+        },
+        merchant: {
+          type: "string",
+          description:
+            "Optional merchant ID (cloudcompute, marketdata, roguevendor) or display label",
+        },
+        agentIntent: {
+          type: "string",
+          description:
+            "Short human-readable business intent for audit logs & Telegram alerts (max 160 chars)",
+        },
+      },
+      required: ["url"],
+    },
+  },
+];
+
+app.post("/api/mcp", async (req: Request, res: Response) => {
+  const rpcBody = (req.body ?? {}) as {
+    jsonrpc?: string;
+    id?: string | number | null;
+    method?: string;
+    params?: Record<string, unknown>;
+  };
+  const rpcId = rpcBody.id ?? null;
+
+  const apiKey = extractCardApiKey(req);
+  if (!apiKey) {
+    res.status(401).json({
+      jsonrpc: "2.0",
+      id: rpcId,
+      error: {
+        code: -32001,
+        message:
+          "Missing agent key. Send Authorization: Bearer <agentKey> or x-agent-key: <agentKey>.",
+      },
+    });
+    return;
+  }
+
+  const match = findCardByApiKey(CONTRACT_ID, apiKey);
+  if (!match) {
+    res.status(401).json({
+      jsonrpc: "2.0",
+      id: rpcId,
+      error: {
+        code: -32001,
+        message: "Invalid ClearCap agent key.",
+      },
+    });
+    return;
+  }
+
+  const method = String(rpcBody.method ?? "").trim();
+
+  if (method === "notifications/initialized") {
+    res.status(204).end();
+    return;
+  }
+
+  if (method === "ping") {
+    res.json({ jsonrpc: "2.0", id: rpcId, result: {} });
+    return;
+  }
+
+  if (method === "initialize") {
+    res.json({
+      jsonrpc: "2.0",
+      id: rpcId,
+      result: {
+        protocolVersion: "2025-03-26",
+        serverInfo: {
+          name: "clearcap-stellar-mcp",
+          version: "1.0.0",
+        },
+        capabilities: {
+          tools: {},
+        },
+      },
+    });
+    return;
+  }
+
+  if (method === "tools/list") {
+    res.json({
+      jsonrpc: "2.0",
+      id: rpcId,
+      result: {
+        tools: MCP_TOOLS_MANIFEST,
+      },
+    });
+    return;
+  }
+
+  if (method === "tools/call") {
+    const params = rpcBody.params ?? {};
+    const toolName = String(params.name ?? "").trim();
+    const args =
+      params.arguments && typeof params.arguments === "object"
+        ? (params.arguments as Record<string, unknown>)
+        : {};
+
+    try {
+      if (toolName === "clearcap_check_budget") {
+        const [vaultBalanceXlm, liveCard] = await Promise.all([
+          getTreasuryBalance(match.workspaceId).catch(() => 0),
+          getOnChainCard(match.card.id),
+        ]);
+
+        const perTxCap = liveCard?.perTxLimitXlm ?? match.card.perTxLimitXlm;
+        const dailyCap = liveCard?.dailyLimitXlm ?? match.card.dailyLimitXlm;
+        const spentToday = liveCard?.spentTodayXlm ?? match.card.spentTodayXlm;
+        const frozen = liveCard?.frozen ?? match.card.frozen;
+        const velocityLimit =
+          match.card.velocityLimitPerMin || DEFAULT_VELOCITY_LIMIT_PER_MIN;
+        const recentVelocity = getRecentChargeCount(match.card.id);
+        const vendors = getVendorsPublic();
+        const allowedMerchants =
+          match.card.allowedVendorIds.length === 0
+            ? ["any"]
+            : match.card.allowedVendorIds.map((vid) => {
+                const v = vendors.find((item) => item.id === vid);
+                return v ? { id: v.id, name: v.name } : { id: vid, name: vid };
+              });
+
+        const budgetResult = {
+          workspaceId: match.workspaceId,
+          companyName: match.state.companyName,
+          cardId: match.card.id,
+          cardLabel: match.card.label,
+          network: "stellar:testnet",
+          contractId: CONTRACT_ID,
+          treasuryBalanceXlm: roundXlm(vaultBalanceXlm),
+          perTxLimitXlm: roundXlm(perTxCap),
+          dailyLimitXlm: roundXlm(dailyCap),
+          spentTodayXlm: roundXlm(spentToday),
+          remainingDailyCapXlm: roundXlm(Math.max(0, dailyCap - spentToday)),
+          allowedMerchants,
+          velocityLimitPerMin: velocityLimit,
+          recentChargesLast60s: recentVelocity,
+          frozen,
+        };
+
+        res.json({
+          jsonrpc: "2.0",
+          id: rpcId,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(budgetResult, null, 2),
+              },
+            ],
+          },
+        });
+        return;
+      }
+
+      if (toolName === "clearcap_pay_x402") {
+        const rawUrlArg =
+          typeof args.url === "string" ? args.url.trim() : "";
+        const merchantArg =
+          typeof args.merchant === "string" ? args.merchant.trim() : "";
+        const rawAmount = Number(args.amount);
+        const agentIntent = sanitizeAgentIntent(args.agentIntent);
+
+        let targetUrl = rawUrlArg;
+        if (!targetUrl && merchantArg) {
+          const catalogVendor = getVendorById(merchantArg.toLowerCase());
+          if (catalogVendor) {
+            targetUrl = `http://127.0.0.1:${PORT}/api/vendors/${catalogVendor.id}/service`;
+          }
+        }
+
+        if (!targetUrl) {
+          res.json({
+            jsonrpc: "2.0",
+            id: rpcId,
+            error: {
+              code: -32602,
+              message:
+                "clearcap_pay_x402 requires a valid url (or known merchant ID).",
+            },
+          });
+          return;
+        }
+
+        const upstreamBodyObj: Record<string, unknown> = {};
+        if (Number.isFinite(rawAmount) && rawAmount > 0) {
+          upstreamBodyObj.amountXlm = roundXlm(rawAmount);
+        }
+        const memo = agentIntent
+          ? agentIntent
+          : merchantArg
+            ? `MCP x402 payment → ${merchantArg}`
+            : `MCP x402 payment`;
+        upstreamBodyObj.memo = memo;
+
+        const execRes = await executeExternalAgentX402({
+          req,
+          workspaceId: match.workspaceId,
+          card: match.card,
+          rawTargetUrl: targetUrl,
+          rawMethod: "POST",
+          upstreamBodyObj,
+          memo,
+          agentIntent,
+        });
+
+        // Strip bulky full workspace state from MCP text output so tool response stays crisp
+        const { state: _omittedState, ...mcpSummary } = execRes.payload;
+        void _omittedState;
+
+        res.json({
+          jsonrpc: "2.0",
+          id: rpcId,
+          result: {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify(
+                  {
+                    httpStatus: execRes.statusCode,
+                    ...mcpSummary,
+                  },
+                  null,
+                  2,
+                ),
+              },
+            ],
+          },
+        });
+        return;
+      }
+
+      res.json({
+        jsonrpc: "2.0",
+        id: rpcId,
+        error: {
+          code: -32601,
+          message: `Unknown MCP tool: ${toolName}`,
+        },
+      });
+      return;
+    } catch (err) {
+      res.json({
+        jsonrpc: "2.0",
+        id: rpcId,
+        error: {
+          code: -32000,
+          message: formatError(err),
+        },
+      });
+      return;
+    }
+  }
+
+  res.json({
+    jsonrpc: "2.0",
+    id: rpcId,
+    error: {
+      code: -32601,
+      message: `Unsupported JSON-RPC method: ${method || "(empty)"}`,
+    },
+  });
 });
 
 // -----------------------------------------------------------------------------
@@ -2086,6 +3108,7 @@ app.post("/api/escalations/:id/resolve", async (req: Request, res: Response) => 
       txHash: result.escalation.txHash ?? null,
       escalations: escalationsPayload.escalations,
       pendingCount: escalationsPayload.pendingCount,
+      cardsSummary: escalationsPayload.cardsSummary,
       telegram: escalationsPayload.telegram,
       state: fullState,
     });

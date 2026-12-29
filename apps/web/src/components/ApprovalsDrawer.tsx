@@ -4,13 +4,16 @@ import {
   CheckCircle2,
   Clock,
   ExternalLink,
+  Flame,
   Loader2,
+  MessageSquareQuote,
   Monitor,
   Send,
   ShieldAlert,
   ShieldCheck,
   Smartphone,
   Snowflake,
+  Unlock,
   X,
 } from "lucide-react";
 import {
@@ -22,6 +25,7 @@ import {
 import type {
   EscalationsResponse,
   EscalationStatus,
+  SpendCard,
   SpendEscalation,
 } from "../types";
 
@@ -30,10 +34,13 @@ export type EscalationAction = "approve" | "deny" | "freeze";
 interface ApprovalsDrawerProps {
   open: boolean;
   companyName: string;
+  cards: SpendCard[];
   data: EscalationsResponse | null;
   resolving: { id: string; action: EscalationAction } | null;
+  unfreezingCardId: number | null;
   onClose: () => void;
   onResolve: (escalationId: string, action: EscalationAction) => Promise<void>;
+  onUnfreezeCard: (cardId: number) => Promise<void>;
 }
 
 function statusMeta(status: EscalationStatus): {
@@ -54,8 +61,17 @@ function statusMeta(status: EscalationStatus): {
   }
 }
 
+function riskBadgeClass(riskTag?: string): string {
+  if (riskTag === "RUNAWAY_VELOCITY") return "badge-crimson";
+  if (riskTag === "UNLISTED_MERCHANT") return "badge-amber";
+  return "badge-terracotta";
+}
+
 function formatRemaining(expiresAtIso: string, nowMs: number): string {
-  const diffSec = Math.max(0, Math.floor((Date.parse(expiresAtIso) - nowMs) / 1000));
+  const diffSec = Math.max(
+    0,
+    Math.floor((Date.parse(expiresAtIso) - nowMs) / 1000),
+  );
   if (diffSec <= 0) return "Expiring...";
   const mins = Math.floor(diffSec / 60);
   const secs = diffSec % 60;
@@ -65,16 +81,22 @@ function formatRemaining(expiresAtIso: string, nowMs: number): string {
 export function ApprovalsDrawer({
   open,
   companyName,
+  cards,
   data,
   resolving,
+  unfreezingCardId,
   onClose,
   onResolve,
+  onUnfreezeCard,
 }: ApprovalsDrawerProps) {
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const escalations: SpendEscalation[] = data?.escalations ?? [];
   const pendingCount = escalations.filter((e) => e.status === "pending").length;
   const telegram = data?.telegram ?? null;
+  const frozenCardMap = new Map<number, boolean>(
+    cards.map((c) => [c.id, c.frozen]),
+  );
 
   useEffect(() => {
     if (!open) return;
@@ -124,7 +146,8 @@ export function ApprovalsDrawer({
               )}
             </div>
             <p className="drawer-subtitle">
-              Real-time human-in-the-loop overrides &amp; on-chain kill switch for{" "}
+              Real-time human-in-the-loop overrides, velocity circuit breaker
+              &amp; on-chain kill switch for{" "}
               <strong style={{ color: "#1A1918" }}>{companyName}</strong>
             </p>
           </div>
@@ -140,7 +163,10 @@ export function ApprovalsDrawer({
 
         <div className="drawer-body">
           {/* 1. Telegram Guard Pairing Card */}
-          <section className="guard-telegram-card" aria-label="Telegram Guard Pairing">
+          <section
+            className="guard-telegram-card"
+            aria-label="Telegram Guard Pairing"
+          >
             <div className="guard-telegram-top">
               <div style={{ display: "flex", alignItems: "center", gap: 9 }}>
                 <div
@@ -151,11 +177,19 @@ export function ApprovalsDrawer({
                   <Send size={15} />
                 </div>
                 <div>
-                  <div style={{ fontSize: 13.5, fontWeight: 700, color: "#1A1918" }}>
-                    Telegram Guard
+                  <div
+                    style={{
+                      fontSize: 13.5,
+                      fontWeight: 700,
+                      color: "#1A1918",
+                    }}
+                  >
+                    Telegram Guard &amp; Pocket CFO
                   </div>
                   <div style={{ fontSize: 12, color: "#6E6A63" }}>
-                    Instant mobile alerts with 1-tap override &amp; freeze
+                    Live alerts + <code className="mono">/status</code>,{" "}
+                    <code className="mono">/panic</code>,{" "}
+                    <code className="mono">/unfreeze</code>
                   </div>
                 </div>
               </div>
@@ -177,10 +211,11 @@ export function ApprovalsDrawer({
 
             {telegram?.connected ? (
               <p className="guard-telegram-desc">
-                Linked to this workspace. When any AI agent breaches a spend cap
-                or calls an unapproved merchant, you&apos;ll receive a live
-                Telegram message with on-chain override &amp; kill-switch
-                controls.
+                Linked to this workspace. Policy breaches &amp; runaway velocity
+                loops push instant alerts to Telegram, and you can run{" "}
+                <code className="mono">/status</code>,{" "}
+                <code className="mono">/panic</code>, or{" "}
+                <code className="mono">/unfreeze</code> anytime from your phone.
               </p>
             ) : telegram?.deepLinkUrl ? (
               <div style={{ marginTop: 12 }}>
@@ -218,7 +253,10 @@ export function ApprovalsDrawer({
           {/* 2. Live Escalation Queue */}
           <div className="drawer-section-label">
             <span>Live Escalation Queue</span>
-            <span className="tabular" style={{ color: "#989289", fontWeight: 500 }}>
+            <span
+              className="tabular"
+              style={{ color: "#989289", fontWeight: 500 }}
+            >
               {escalations.length} total
             </span>
           </div>
@@ -230,10 +268,11 @@ export function ApprovalsDrawer({
                 No Spend Escalations Yet
               </div>
               <p style={{ margin: "4px 0 0", fontSize: 12.5, color: "#6E6A63" }}>
-                Trigger an over-limit charge or unapproved vendor request in{" "}
-                <strong>Live Charge &amp; Fraud Test</strong> (or via{" "}
-                <code className="mono">/api/agent/fetch</code>) to see live
-                governance alerts appear here.
+                Trigger an over-limit charge, unapproved vendor request, or
+                runaway loop in <strong>Live Charge &amp; Fraud Test</strong>{" "}
+                (or via <code className="mono">/api/agent/fetch</code> /{" "}
+                <code className="mono">/api/mcp</code>) to see live governance
+                alerts appear here.
               </p>
             </div>
           ) : (
@@ -242,8 +281,12 @@ export function ApprovalsDrawer({
                 const meta = statusMeta(esc.status);
                 const isPending = esc.status === "pending";
                 const isBusy = resolving?.id === esc.id;
+                const isCardFrozen = frozenCardMap.get(esc.cardId) === true;
+                const isUnfreezingThisCard = unfreezingCardId === esc.cardId;
                 const displayAmount = formatXlm(
-                  Number.isFinite(esc.amountXlm) ? esc.amountXlm : esc.amountUsdc,
+                  Number.isFinite(esc.amountXlm)
+                    ? esc.amountXlm
+                    : esc.amountUsdc,
                 );
 
                 return (
@@ -267,6 +310,28 @@ export function ApprovalsDrawer({
                       </span>
                     </div>
 
+                    {esc.riskBadge && (
+                      <div className="escalation-risk-row">
+                        <span
+                          className={`badge ${riskBadgeClass(esc.riskTag)}`}
+                        >
+                          <Flame size={11} />
+                          <span>{esc.riskBadge}</span>
+                        </span>
+                      </div>
+                    )}
+
+                    {esc.agentIntent && (
+                      <div className="escalation-intent-quote">
+                        <MessageSquareQuote
+                          size={13}
+                          color="#C85228"
+                          style={{ flexShrink: 0, marginTop: 2 }}
+                        />
+                        <span>&ldquo;{esc.agentIntent}&rdquo;</span>
+                      </div>
+                    )}
+
                     <div className="escalation-details">
                       <div className="escalation-kv">
                         <span>Vendor</span>
@@ -280,7 +345,10 @@ export function ApprovalsDrawer({
                         <span>Violation</span>
                         <strong
                           style={{
-                            color: isPending ? "#B42318" : "#1A1918",
+                            color:
+                              isPending || esc.riskTag === "RUNAWAY_VELOCITY"
+                                ? "#B42318"
+                                : "#1A1918",
                             textAlign: "right",
                           }}
                         >
@@ -310,7 +378,13 @@ export function ApprovalsDrawer({
                     {isPending ? (
                       <>
                         <div className="escalation-ttl-row tabular">
-                          <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                          <span
+                            style={{
+                              display: "inline-flex",
+                              alignItems: "center",
+                              gap: 5,
+                            }}
+                          >
                             <Clock size={12} />
                             <span>{formatRemaining(esc.expiresAt, nowMs)}</span>
                           </span>
@@ -388,6 +462,11 @@ export function ApprovalsDrawer({
                               <Monitor size={12} color="#6E6A63" />
                               <span>Resolved via Dashboard</span>
                             </>
+                          ) : esc.resolvedBy === "velocity_guard" ? (
+                            <>
+                              <ShieldAlert size={12} color="#B42318" />
+                              <span>Auto-Frozen by Velocity Guard</span>
+                            </>
                           ) : (
                             <>
                               <ShieldAlert size={12} color="#989289" />
@@ -415,6 +494,32 @@ export function ApprovalsDrawer({
                             <ExternalLink size={11} />
                           </a>
                         )}
+                      </div>
+                    )}
+
+                    {isCardFrozen && (
+                      <div style={{ marginTop: 10 }}>
+                        <button
+                          type="button"
+                          className="btn btn-forest btn-sm"
+                          style={{ width: "100%" }}
+                          disabled={
+                            isUnfreezingThisCard || Boolean(resolving)
+                          }
+                          onClick={() => void onUnfreezeCard(esc.cardId)}
+                        >
+                          {isUnfreezingThisCard ? (
+                            <>
+                              <Loader2 size={13} className="spin" />
+                              <span>Unfreezing Card On-Chain...</span>
+                            </>
+                          ) : (
+                            <>
+                              <Unlock size={13} />
+                              <span>Unfreeze Card #{esc.cardId} On-Chain</span>
+                            </>
+                          )}
+                        </button>
                       </div>
                     )}
                   </article>

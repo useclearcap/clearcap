@@ -36,6 +36,7 @@ import {
   stellarExpertContractUrl,
   stellarExpertTxUrl,
   switchToWalletWorkspace,
+  unfreezeCard,
   type WakeStatus,
 } from "./api";
 import {
@@ -94,10 +95,12 @@ export function App() {
     id: string;
     action: EscalationAction;
   } | null>(null);
+  const [unfreezingCardId, setUnfreezingCardId] = useState<number | null>(null);
 
   const prevEscalationSnapshotRef = useRef<{
     workspaceId: string;
     statuses: Map<string, EscalationStatus>;
+    cardsFrozen: Map<number, boolean>;
     telegramConnected: boolean;
   } | null>(null);
 
@@ -181,6 +184,8 @@ export function App() {
         }
 
         let needsWorkspaceRefresh = false;
+        let telegramToastShown = false;
+
         for (const esc of next.escalations) {
           const priorStatus = prev.statuses.get(esc.id);
           if (priorStatus === "pending" && esc.status !== "pending") {
@@ -192,6 +197,7 @@ export function App() {
             }
 
             if (esc.resolvedBy === "telegram") {
+              telegramToastShown = true;
               const txAction = esc.txHash
                 ? {
                     label: "View on Stellar Expert",
@@ -221,6 +227,24 @@ export function App() {
           }
         }
 
+        // Detect live card freeze/unfreeze triggered via Telegram (/panic, /unfreeze, unfreeze button)
+        if (next.cardsSummary) {
+          for (const cardItem of next.cardsSummary) {
+            const prevFrozen = prev.cardsFrozen.get(cardItem.id);
+            if (prevFrozen !== undefined && prevFrozen !== cardItem.frozen) {
+              needsWorkspaceRefresh = true;
+              if (!telegramToastShown) {
+                notify(
+                  cardItem.frozen ? "error" : "success",
+                  cardItem.frozen
+                    ? `Live Update: "${cardItem.label}" frozen on-chain.`
+                    : `Live Update: "${cardItem.label}" unfrozen on-chain.`,
+                );
+              }
+            }
+          }
+        }
+
         if (needsWorkspaceRefresh) {
           void fetchState()
             .then((fresh) => setState(fresh))
@@ -231,6 +255,9 @@ export function App() {
       prevEscalationSnapshotRef.current = {
         workspaceId: next.workspaceId,
         statuses: new Map(next.escalations.map((e) => [e.id, e.status])),
+        cardsFrozen: new Map(
+          (next.cardsSummary ?? []).map((c) => [c.id, c.frozen]),
+        ),
         telegramConnected: next.telegram.connected,
       };
       setEscalationsData(next);
@@ -289,12 +316,16 @@ export function App() {
         companyName: res.state.companyName,
         escalations: res.escalations,
         pendingCount: res.pendingCount,
+        cardsSummary: res.cardsSummary,
         telegram: res.telegram,
       };
       prevEscalationSnapshotRef.current = {
         workspaceId: nextEscalations.workspaceId,
         statuses: new Map(
           nextEscalations.escalations.map((e) => [e.id, e.status]),
+        ),
+        cardsFrozen: new Map(
+          (nextEscalations.cardsSummary ?? []).map((c) => [c.id, c.frozen]),
         ),
         telegramConnected: nextEscalations.telegram.connected,
       };
@@ -333,6 +364,35 @@ export function App() {
       );
     } finally {
       setResolvingEscalation(null);
+    }
+  }
+
+  async function handleUnfreezeCard(cardId: number) {
+    setUnfreezingCardId(cardId);
+    try {
+      const res = await unfreezeCard(cardId);
+      setState(res.state);
+      if (prevEscalationSnapshotRef.current) {
+        prevEscalationSnapshotRef.current.cardsFrozen.set(cardId, false);
+      }
+      void syncEscalations();
+      notify(
+        "success",
+        `Spend Card #${cardId} unfrozen on-chain and velocity window reset.`,
+        res.txHash
+          ? {
+              label: "View on Stellar Expert",
+              url: stellarExpertTxUrl(res.txHash),
+            }
+          : undefined,
+      );
+    } catch (err) {
+      notify(
+        "error",
+        err instanceof Error ? err.message : "Failed to unfreeze Spend Card.",
+      );
+    } finally {
+      setUnfreezingCardId(null);
     }
   }
 
@@ -977,10 +1037,13 @@ export function App() {
       <ApprovalsDrawer
         open={showApprovalsDrawer}
         companyName={state.companyName}
+        cards={state.cards}
         data={escalationsData}
         resolving={resolvingEscalation}
+        unfreezingCardId={unfreezingCardId}
         onClose={() => setShowApprovalsDrawer(false)}
         onResolve={handleResolveEscalation}
+        onUnfreezeCard={handleUnfreezeCard}
       />
 
       {showResetModal && (

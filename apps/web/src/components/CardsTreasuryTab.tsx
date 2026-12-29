@@ -31,6 +31,7 @@ import {
   shortAddress,
   stellarExpertTxUrl,
   toggleCardFreeze,
+  unfreezeCard,
   updateCardPolicy,
   withdrawTreasury,
 } from "../api";
@@ -39,12 +40,17 @@ import type {
   SpendCard,
   WorkspaceStateResponse,
 } from "../types";
+import type { ToastAction } from "./WalletBar";
 import { VerificationDrawer } from "./VerificationDrawer";
 
 interface CardsTreasuryTabProps {
   state: WorkspaceStateResponse;
   onStateChange: (next: WorkspaceStateResponse) => void;
-  onNotify: (kind: "success" | "error", message: string) => void;
+  onNotify: (
+    kind: "success" | "error",
+    message: string,
+    action?: ToastAction,
+  ) => void;
   onOpenApprovals?: () => void;
   onEscalationCreated?: () => void;
 }
@@ -82,11 +88,14 @@ export function CardsTreasuryTab({
   const [editVendors, setEditVendors] = useState<string[]>([]);
   const [updatingPolicy, setUpdatingPolicy] = useState(false);
 
-  // Connect AI Agent modal state
+  // Connect Agent in 10 Seconds modal state
   const [agentModalCard, setAgentModalCard] = useState<SpendCard | null>(null);
   const [revealKey, setRevealKey] = useState(false);
-  const [copiedItem, setCopiedItem] = useState<"key" | "snippet" | null>(null);
-  const [snippetTab, setSnippetTab] = useState<"curl" | "node">("curl");
+  const [copiedItem, setCopiedItem] = useState<
+    "key" | "mcp" | "node" | "python" | "curl" | null
+  >(null);
+  const [snippetTab, setSnippetTab] = useState<"mcp" | "sdk" | "curl">("mcp");
+  const [curlMode, setCurlMode] = useState<"valid" | "escalation">("valid");
   const [proxyVendorId, setProxyVendorId] = useState<string>("cloudcompute");
   const [runningProxyTest, setRunningProxyTest] = useState(false);
   const [proxyResult, setProxyResult] = useState<AgentProxyResponse | null>(
@@ -129,13 +138,22 @@ export function CardsTreasuryTab({
   async function handleToggleFreeze(cardId: number, nextFrozen: boolean) {
     setFreezingCardId(cardId);
     try {
-      const res = await toggleCardFreeze(cardId, nextFrozen);
+      const res = nextFrozen
+        ? await toggleCardFreeze(cardId, true)
+        : await unfreezeCard(cardId);
       onStateChange(res.state);
+      onEscalationCreated?.();
       onNotify(
         "success",
         nextFrozen
           ? `Card #${cardId} frozen on-chain. All future charges will be blocked.`
-          : `Card #${cardId} unfrozen and active again.`,
+          : `Card #${cardId} unfrozen on-chain and velocity window reset.`,
+        res.txHash
+          ? {
+              label: "View TX on Stellar Expert",
+              url: stellarExpertTxUrl(res.txHash),
+            }
+          : undefined,
       );
     } catch (err) {
       onNotify(
@@ -223,13 +241,18 @@ export function CardsTreasuryTab({
 
   function openConnectAgent(card: SpendCard) {
     setAgentModalCard(card);
-    setRevealKey(false);
+    setRevealKey(true);
     setCopiedItem(null);
+    setSnippetTab("mcp");
+    setCurlMode("valid");
     setProxyResult(null);
     setProxyVendorId("cloudcompute");
   }
 
-  async function handleCopy(text: string, item: "key" | "snippet") {
+  async function handleCopy(
+    text: string,
+    item: "key" | "mcp" | "node" | "python" | "curl",
+  ) {
     try {
       await navigator.clipboard.writeText(text);
       setCopiedItem(item);
@@ -239,36 +262,81 @@ export function CardsTreasuryTab({
     }
   }
 
-  function buildAgentSnippet(card: SpendCard, tab: "curl" | "node"): string {
-    const apiOrigin = getApiOriginForSnippets();
-    const targetUrl = `${apiOrigin}/api/vendors/${proxyVendorId}/service`;
-    const keyDisplay = revealKey ? card.apiKey : "cc_live_YOUR_CARD_API_KEY";
+  function getCardKeyForSnippet(card: SpendCard): string {
+    return revealKey ? card.apiKey : "cc_live_YOUR_CARD_API_KEY";
+  }
 
-    if (tab === "curl") {
+  function buildMcpSnippet(card: SpendCard): string {
+    const apiOrigin = getApiOriginForSnippets();
+    const keyDisplay = getCardKeyForSnippet(card);
+    return JSON.stringify(
+      {
+        mcpServers: {
+          clearcap: {
+            url: `${apiOrigin}/api/mcp`,
+            headers: {
+              Authorization: `Bearer ${keyDisplay}`,
+            },
+          },
+        },
+      },
+      null,
+      2,
+    );
+  }
+
+  function buildNodeDropInSnippet(card: SpendCard): string {
+    const apiOrigin = getApiOriginForSnippets();
+    const keyDisplay = getCardKeyForSnippet(card);
+    return `const res = await fetch("${apiOrigin}/api/agent/fetch", {
+  method: "POST",
+  headers: { "Content-Type": "application/json", Authorization: "Bearer ${keyDisplay}" },
+  body: JSON.stringify({ targetUrl: "${apiOrigin}/api/vendors/cloudcompute/service", method: "POST", agentIntent: "Pull Q4 SEC filings" }),
+});
+console.log(await res.json());`;
+  }
+
+  function buildPythonDropInSnippet(card: SpendCard): string {
+    const apiOrigin = getApiOriginForSnippets();
+    const keyDisplay = getCardKeyForSnippet(card);
+    return `import requests
+res = requests.post(
+    "${apiOrigin}/api/agent/fetch",
+    headers={"Authorization": "Bearer ${keyDisplay}"},
+    json={"targetUrl": "${apiOrigin}/api/vendors/cloudcompute/service", "method": "POST", "agentIntent": "Pull Q4 SEC filings"},
+)
+print(res.json())`;
+  }
+
+  function buildCurlTestSnippet(
+    card: SpendCard,
+    mode: "valid" | "escalation",
+  ): string {
+    const apiOrigin = getApiOriginForSnippets();
+    const keyDisplay = getCardKeyForSnippet(card);
+    if (mode === "escalation") {
+      const overCapAmount = Number(
+        Math.max(2.5, card.perTxLimitXlm * 2.5).toFixed(2),
+      );
       return `curl -X POST "${apiOrigin}/api/agent/fetch" \\
   -H "Content-Type: application/json" \\
-  -H "x-clearcap-key: ${keyDisplay}" \\
+  -H "Authorization: Bearer ${keyDisplay}" \\
   -d '{
-    "targetUrl": "${targetUrl}",
+    "targetUrl": "${apiOrigin}/api/vendors/cloudcompute/service",
     "method": "POST",
-    "memo": "External agent API request"
+    "body": { "amountXlm": ${overCapAmount} },
+    "agentIntent": "Buy high-res satellite tile for Q4 forecast"
   }'`;
     }
 
-    return `const res = await fetch("${apiOrigin}/api/agent/fetch", {
-  method: "POST",
-  headers: {
-    "Content-Type": "application/json",
-    "x-clearcap-key": "${keyDisplay}",
-  },
-  body: JSON.stringify({
-    targetUrl: "${targetUrl}",
-    method: "POST",
-    memo: "External agent API request",
-  }),
-});
-const data = await res.json();
-console.log(data);`;
+    return `curl -X POST "${apiOrigin}/api/agent/fetch" \\
+  -H "Content-Type: application/json" \\
+  -H "Authorization: Bearer ${keyDisplay}" \\
+  -d '{
+    "targetUrl": "${apiOrigin}/api/vendors/cloudcompute/service",
+    "method": "POST",
+    "agentIntent": "Pull Q4 SEC filings"
+  }'`;
   }
 
   async function handleRunProxyTest() {
@@ -282,6 +350,10 @@ console.log(data);`;
         targetUrl,
         method: "POST",
         memo: `Live AI Agent Proxy Test (${proxyVendorId})`,
+        agentIntent:
+          proxyVendorId === "roguevendor"
+            ? "Scrape unverified third-party broker feed"
+            : "Pull Q4 SEC filings",
       });
       setProxyResult(result);
       if (result.state) {
@@ -561,11 +633,17 @@ console.log(data);`;
                     </div>
                   </div>
 
-                  <div className="card-stats-row">
+                    <div className="card-stats-row">
                     <div>
                       <div className="card-stat-label">Per-Tx Cap</div>
                       <div className="card-stat-val tabular">
                         {formatXlm(card.perTxLimitXlm)}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="card-stat-label">Velocity Guard</div>
+                      <div className="card-stat-val tabular">
+                        {card.velocityLimitPerMin ?? 3} tx / 60s
                       </div>
                     </div>
                     <div>
@@ -620,7 +698,7 @@ console.log(data);`;
                         onClick={() => openConnectAgent(card)}
                       >
                         <Bot size={13} />
-                        <span>Connect AI Agent</span>
+                        <span>Connect Agent</span>
                       </button>
 
                       <button
@@ -951,11 +1029,11 @@ console.log(data);`;
             <div className="modal-header">
               <div>
                 <h2 id="connect-agent-modal-title" className="modal-title">
-                  Connect AI Agent — {agentModalCard.label}
+                  Connect Agent in 10 Seconds — {agentModalCard.label}
                 </h2>
                 <div style={{ fontSize: 12.5, color: "#6E6A63", marginTop: 2 }}>
-                  Route any external agent&apos;s paid API calls through Clearcap&apos;s
-                  policy-enforced x402 gateway.
+                  Plug into Cursor / Claude MCP, Node / Python, or terminal{" "}
+                  <code className="mono">curl</code> with zero private keys.
                 </div>
               </div>
               <button
@@ -972,7 +1050,7 @@ console.log(data);`;
               {/* Scoped Card API Key */}
               <div className="field-group">
                 <div className="field-label">
-                  Scoped Card API Key (<code className="mono">x-clearcap-key</code>)
+                  Scoped Agent Key (<code className="mono">Authorization: Bearer</code>)
                 </div>
                 <div className="api-key-box">
                   <span
@@ -1016,55 +1094,181 @@ console.log(data);`;
                 <div className="field-hint">
                   Scoped strictly to Card #{agentModalCard.id} (
                   {formatXlm(agentModalCard.perTxLimitXlm)} per-tx ·{" "}
-                  {formatXlm(agentModalCard.dailyLimitXlm)} daily). Never
-                  exposes company treasury keys.
+                  {formatXlm(agentModalCard.dailyLimitXlm)} daily ·{" "}
+                  {agentModalCard.velocityLimitPerMin ?? 3} tx/60s Velocity
+                  Guard).
                 </div>
               </div>
 
-              {/* Copy-Paste Integration Snippets */}
+              {/* 3 Copy-Ready Integration Tabs */}
               <div className="field-group">
                 <div className="code-tabs">
                   <div className="code-tab-group">
                     <button
                       type="button"
-                      className={`code-tab ${snippetTab === "curl" ? "active" : ""}`}
-                      onClick={() => setSnippetTab("curl")}
+                      className={`code-tab ${snippetTab === "mcp" ? "active" : ""}`}
+                      onClick={() => setSnippetTab("mcp")}
                     >
-                      cURL
+                      Cursor / Claude MCP
                     </button>
                     <button
                       type="button"
-                      className={`code-tab ${snippetTab === "node" ? "active" : ""}`}
-                      onClick={() => setSnippetTab("node")}
+                      className={`code-tab ${snippetTab === "sdk" ? "active" : ""}`}
+                      onClick={() => setSnippetTab("sdk")}
                     >
-                      Node.js fetch
+                      Node / Python Drop-In
+                    </button>
+                    <button
+                      type="button"
+                      className={`code-tab ${snippetTab === "curl" ? "active" : ""}`}
+                      onClick={() => setSnippetTab("curl")}
+                    >
+                      Terminal curl Test
                     </button>
                   </div>
 
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={() =>
-                      void handleCopy(
-                        buildAgentSnippet(agentModalCard, snippetTab),
-                        "snippet",
-                      )
-                    }
-                  >
-                    {copiedItem === "snippet" ? (
-                      <Check size={13} color="#2E6F40" />
-                    ) : (
-                      <Copy size={13} />
-                    )}
-                    <span>
-                      {copiedItem === "snippet" ? "Copied" : "Copy Snippet"}
-                    </span>
-                  </button>
+                  {snippetTab === "mcp" && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() =>
+                        void handleCopy(buildMcpSnippet(agentModalCard), "mcp")
+                      }
+                    >
+                      {copiedItem === "mcp" ? (
+                        <Check size={13} color="#2E6F40" />
+                      ) : (
+                        <Copy size={13} />
+                      )}
+                      <span>
+                        {copiedItem === "mcp" ? "Copied" : "Copy MCP JSON"}
+                      </span>
+                    </button>
+                  )}
+
+                  {snippetTab === "curl" && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() =>
+                        void handleCopy(
+                          buildCurlTestSnippet(agentModalCard, curlMode),
+                          "curl",
+                        )
+                      }
+                    >
+                      {copiedItem === "curl" ? (
+                        <Check size={13} color="#2E6F40" />
+                      ) : (
+                        <Copy size={13} />
+                      )}
+                      <span>
+                        {copiedItem === "curl" ? "Copied" : "Copy curl"}
+                      </span>
+                    </button>
+                  )}
                 </div>
 
-                <pre className="code-block">
-                  {buildAgentSnippet(agentModalCard, snippetTab)}
-                </pre>
+                {snippetTab === "mcp" && (
+                  <>
+                    <pre className="code-block">
+                      {buildMcpSnippet(agentModalCard)}
+                    </pre>
+                    <div className="field-hint" style={{ marginTop: 6 }}>
+                      Exposes 2 live JSON-RPC 2.0 MCP tools:{" "}
+                      <code className="mono">clearcap_check_budget</code> and{" "}
+                      <code className="mono">clearcap_pay_x402</code>.
+                    </div>
+                  </>
+                )}
+
+                {snippetTab === "sdk" && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                    <div>
+                      <div className="snippet-sublabel">
+                        <span>JavaScript / Node.js (fetch)</span>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          style={{ padding: "3px 9px", fontSize: 11.5 }}
+                          onClick={() =>
+                            void handleCopy(
+                              buildNodeDropInSnippet(agentModalCard),
+                              "node",
+                            )
+                          }
+                        >
+                          {copiedItem === "node" ? (
+                            <Check size={12} color="#2E6F40" />
+                          ) : (
+                            <Copy size={12} />
+                          )}
+                          <span>{copiedItem === "node" ? "Copied" : "Copy"}</span>
+                        </button>
+                      </div>
+                      <pre className="code-block">
+                        {buildNodeDropInSnippet(agentModalCard)}
+                      </pre>
+                    </div>
+
+                    <div>
+                      <div className="snippet-sublabel">
+                        <span>Python (requests)</span>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          style={{ padding: "3px 9px", fontSize: 11.5 }}
+                          onClick={() =>
+                            void handleCopy(
+                              buildPythonDropInSnippet(agentModalCard),
+                              "python",
+                            )
+                          }
+                        >
+                          {copiedItem === "python" ? (
+                            <Check size={12} color="#2E6F40" />
+                          ) : (
+                            <Copy size={12} />
+                          )}
+                          <span>
+                            {copiedItem === "python" ? "Copied" : "Copy"}
+                          </span>
+                        </button>
+                      </div>
+                      <pre className="code-block">
+                        {buildPythonDropInSnippet(agentModalCard)}
+                      </pre>
+                    </div>
+                  </div>
+                )}
+
+                {snippetTab === "curl" && (
+                  <>
+                    <div className="curl-mode-toggle">
+                      <button
+                        type="button"
+                        className={`curl-mode-btn ${
+                          curlMode === "valid" ? "active" : ""
+                        }`}
+                        onClick={() => setCurlMode("valid")}
+                      >
+                        Valid Charge (0.50 XLM)
+                      </button>
+                      <button
+                        type="button"
+                        className={`curl-mode-btn ${
+                          curlMode === "escalation" ? "active alert" : ""
+                        }`}
+                        onClick={() => setCurlMode("escalation")}
+                      >
+                        Trigger Policy Escalation (Pings Telegram)
+                      </button>
+                    </div>
+                    <pre className="code-block">
+                      {buildCurlTestSnippet(agentModalCard, curlMode)}
+                    </pre>
+                  </>
+                )}
               </div>
 
               {/* 1-Click Live Proxy Test */}

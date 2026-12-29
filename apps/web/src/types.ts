@@ -30,6 +30,7 @@ export interface SpendCard {
   allowedVendorIds: string[];
   expiresAt: number;
   frozen: boolean;
+  velocityLimitPerMin?: number;
   issuedTxHash: string;
   createdAt: string;
 }
@@ -102,6 +103,9 @@ export interface LedgerEntry {
   errorCode?: number;
   errorName?: string;
   blockedReason?: string;
+  riskTag?: string;
+  riskBadge?: string;
+  agentIntent?: string;
   verificationTrace?: VerificationTrace;
 }
 
@@ -122,7 +126,10 @@ export type EscalationStatus =
   | "frozen_vault"
   | "expired";
 
-export type EscalationResolutionSource = "telegram" | "dashboard";
+export type EscalationResolutionSource =
+  | "telegram"
+  | "dashboard"
+  | "velocity_guard";
 
 export interface SpendEscalation {
   id: string;
@@ -137,6 +144,11 @@ export interface SpendEscalation {
   amountXlm: number;
   memo: string;
   reason: string;
+  agentIntent?: string;
+  riskBadge?: string;
+  riskTag?: string;
+  velocityCount?: number;
+  velocityWindowSec?: number;
   errorCode?: number;
   errorName?: string;
   status: EscalationStatus;
@@ -147,6 +159,13 @@ export interface SpendEscalation {
   txHash?: string;
   vaultWithdrawTxHash?: string;
   telegramMessageId?: number;
+}
+
+export interface CardSummaryItem {
+  id: number;
+  label: string;
+  frozen: boolean;
+  velocityLimitPerMin: number;
 }
 
 export interface TelegramGuardStatus {
@@ -162,6 +181,7 @@ export interface EscalationsResponse {
   companyName: string;
   escalations: SpendEscalation[];
   pendingCount: number;
+  cardsSummary?: CardSummaryItem[];
   telegram: TelegramGuardStatus;
 }
 
@@ -172,6 +192,7 @@ export interface ResolveEscalationResponse {
   txHash: string | null;
   escalations: SpendEscalation[];
   pendingCount: number;
+  cardsSummary?: CardSummaryItem[];
   telegram: TelegramGuardStatus;
   state: WorkspaceStateResponse;
 }
@@ -215,9 +236,15 @@ export interface X402Challenge {
 export interface ChargeResponse {
   ok: boolean;
   blocked: boolean;
+  velocityTripped?: boolean;
+  autoFrozen?: boolean;
   reason?: string;
   errorCode?: number;
   errorName?: string;
+  riskTag?: string;
+  riskBadge?: string;
+  agentIntent?: string | null;
+  freezeTxHash?: string | null;
   escalationId?: string | null;
   escalation?: SpendEscalation | null;
   txHash?: string;
@@ -233,11 +260,17 @@ export interface ChargeResponse {
 export interface AgentProxyResponse {
   ok: boolean;
   blocked?: boolean;
+  velocityTripped?: boolean;
+  autoFrozen?: boolean;
   passthrough?: boolean;
   status?: number;
   error?: string;
   errorCode?: number;
   errorName?: string;
+  riskTag?: string;
+  riskBadge?: string;
+  agentIntent?: string | null;
+  freezeTxHash?: string | null;
   reason?: string;
   escalationId?: string | null;
   escalation?: SpendEscalation | null;

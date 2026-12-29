@@ -159,6 +159,28 @@ export async function initTelegramBot(): Promise<void> {
     }
   }
 
+  // Register Pocket CFO slash commands cleanly on startup
+  await callTelegramApi<boolean>("setMyCommands", {
+    commands: [
+      {
+        command: "status",
+        description: "Live treasury balance, cards & today's spend",
+      },
+      {
+        command: "panic",
+        description: "Emergency kill-switch: freeze all active cards on-chain",
+      },
+      {
+        command: "unfreeze",
+        description: "Restore a frozen agent card on-chain",
+      },
+      {
+        command: "help",
+        description: "Show ClearCap Guard commands",
+      },
+    ],
+  });
+
   const publicApiUrl = getPublicApiUrl();
   if (!publicApiUrl) {
     return;
@@ -228,13 +250,23 @@ function formatEscalationDetailsHtml(
     ? `${escalation.reason} (${escalation.errorName})`
     : escalation.reason;
 
-  return [
+  const lines = [
     `<b>Agent:</b> ${escapeHtml(escalation.agentName)} (Card #${escalation.cardId})`,
     `<b>Vendor:</b> ${escapeHtml(escalation.vendor)}`,
     `<b>Amount:</b> ${amount} XLM`,
     `<b>Violation:</b> ${escapeHtml(violation)}`,
-    `<b>Workspace:</b> ${escapeHtml(companyName)}`,
-  ].join("\n");
+  ];
+
+  if (escalation.riskBadge) {
+    lines.push(`<b>Risk Badge:</b> <code>${escapeHtml(escalation.riskBadge)}</code>`);
+  }
+
+  if (escalation.agentIntent) {
+    lines.push(`💬 <b>Intent:</b> "${escapeHtml(escalation.agentIntent)}"`);
+  }
+
+  lines.push(`<b>Workspace:</b> ${escapeHtml(companyName)}`);
+  return lines.join("\n");
 }
 
 export async function sendEscalationAlert(
@@ -287,7 +319,9 @@ export async function editEscalationResolutionMessage(
       ? "Telegram"
       : escalation.resolvedBy === "dashboard"
         ? "Dashboard"
-        : "System";
+        : escalation.resolvedBy === "velocity_guard"
+          ? "Velocity Guard"
+          : "System";
 
   let header = "ℹ️ <b>ClearCap Guard — Resolved</b>";
   let outcomeLine = `<b>Status:</b> ${escapeHtml(escalation.status)}`;
@@ -329,4 +363,73 @@ export async function editEscalationResolutionMessage(
     disable_web_page_preview: true,
     reply_markup: { inline_keyboard: [] },
   });
+}
+
+export async function sendRunawayAutoFreezeAlert(input: {
+  chatId: string;
+  companyName: string;
+  cardId: number;
+  cardLabel: string;
+  attemptCount: number;
+  elapsedSec: number;
+  velocityLimit: number;
+  riskBadge: string;
+  agentIntent?: string;
+  freezeTxHash: string;
+}): Promise<number | null> {
+  const shortHash = `${input.freezeTxHash.slice(0, 8)}...${input.freezeTxHash.slice(-6)}`;
+  const lines = [
+    `🛑 <b>Runaway Loop Auto-Frozen On-Chain</b>`,
+    ``,
+    `<b>Card:</b> ${escapeHtml(input.cardLabel)} (Card #${input.cardId})`,
+    `<b>Velocity:</b> ${input.attemptCount} charges in ${input.elapsedSec}s (limit ${input.velocityLimit}/60s)`,
+    `<b>Risk Badge:</b> <code>${escapeHtml(input.riskBadge)}</code>`,
+  ];
+
+  if (input.agentIntent) {
+    lines.push(`💬 <b>Intent:</b> "${escapeHtml(input.agentIntent)}"`);
+  }
+
+  lines.push(
+    `<b>Workspace:</b> ${escapeHtml(input.companyName)}`,
+    `<b>Freeze Proof:</b> <a href="${stellarExpertTxLink(input.freezeTxHash)}">Stellar Expert (${escapeHtml(shortHash)}) ↗</a>`,
+    ``,
+    `<i>Circuit breaker locked this Spend Card on Soroban Testnet automatically.</i>`,
+  );
+
+  const msg = await sendTelegramMessage(input.chatId, lines.join("\n"), {
+    reply_markup: {
+      inline_keyboard: [
+        [
+          {
+            text: "🔓 Unfreeze Card On-Chain",
+            callback_data: `unfreeze:${input.cardId}`,
+          },
+        ],
+      ],
+    },
+  });
+
+  return msg?.message_id ?? null;
+}
+
+export async function editTelegramMessageHtml(
+  chatId: string,
+  messageId: number,
+  htmlText: string,
+): Promise<void> {
+  await callTelegramApi<TelegramMessage>("editMessageText", {
+    chat_id: chatId,
+    message_id: messageId,
+    text: htmlText,
+    parse_mode: "HTML",
+    disable_web_page_preview: true,
+    reply_markup: { inline_keyboard: [] },
+  });
+}
+
+export function formatStellarExpertAnchor(txHash: string, label?: string): string {
+  const shortHash = `${txHash.slice(0, 8)}...${txHash.slice(-6)}`;
+  const text = label ?? `Stellar Expert (${shortHash})`;
+  return `<a href="${stellarExpertTxLink(txHash)}">${escapeHtml(text)} ↗</a>`;
 }

@@ -124,8 +124,14 @@ export function getConnectedWalletFromWorkspaceId(
 
 export function getApiOriginForSnippets(): string {
   if (API_BASE) return API_BASE;
-  if (typeof window !== "undefined") return window.location.origin;
-  return "http://localhost:4000";
+  if (typeof window !== "undefined") {
+    const host = window.location.hostname;
+    if (host === "localhost" || host === "127.0.0.1") {
+      return "http://localhost:4000";
+    }
+    return "https://clearcap-api.onrender.com";
+  }
+  return "https://clearcap-api.onrender.com";
 }
 
 async function requestJson<T>(
@@ -410,6 +416,20 @@ export function toggleCardFreeze(
   });
 }
 
+export function unfreezeCard(cardId: number): Promise<{
+  ok: boolean;
+  cardId: number;
+  frozen: boolean;
+  velocityReset: boolean;
+  txHash: string;
+  state: WorkspaceStateResponse;
+}> {
+  return requestJson(`/api/cards/${cardId}/unfreeze`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
 export function updateCardPolicy(
   cardId: number,
   input: {
@@ -429,14 +449,39 @@ export function updateCardPolicy(
   });
 }
 
-export function chargeCard(
+export async function chargeCard(
   cardId: number,
-  input: { vendorId: string; amountXlm: number; memo: string },
+  input: {
+    vendorId: string;
+    amountXlm: number;
+    memo: string;
+    agentIntent?: string;
+  },
 ): Promise<ChargeResponse> {
-  return requestJson<ChargeResponse>(`/api/cards/${cardId}/charge`, {
+  const workspaceId = getActiveWorkspaceId();
+  const response = await fetch(`${API_BASE}/api/cards/${cardId}/charge`, {
     method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Clearcap-Workspace": workspaceId,
+    },
     body: JSON.stringify(input),
   });
+
+  const data = (await response.json().catch(() => ({}))) as ChargeResponse & {
+    error?: string;
+  };
+
+  // HTTP 429 with blocked: true is a valid Velocity Guard circuit-breaker response
+  if (response.status === 429 && data.blocked) {
+    return data;
+  }
+
+  if (!response.ok) {
+    throw new Error(data.error || `Request failed (${response.status})`);
+  }
+
+  return data;
 }
 
 export async function callAgentProxy(
@@ -446,6 +491,7 @@ export async function callAgentProxy(
     method?: "GET" | "POST";
     body?: unknown;
     memo?: string;
+    agentIntent?: string;
   },
 ): Promise<AgentProxyResponse> {
   const response = await fetch(`${API_BASE}/api/agent/fetch`, {
@@ -459,8 +505,8 @@ export async function callAgentProxy(
 
   const data = (await response.json().catch(() => ({}))) as AgentProxyResponse;
 
-  // HTTP 403 with blocked: true is a valid on-chain policy enforcement response
-  if (response.status === 403 && data.blocked) {
+  // HTTP 403 (policy block) and 429 (velocity circuit breaker) are valid enforcement responses
+  if ((response.status === 403 || response.status === 429) && data.blocked) {
     return data;
   }
 

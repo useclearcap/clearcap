@@ -22,22 +22,38 @@ Every deposit, card issuance, policy update, kill-switch freeze, `x402` vendor s
 
 > **Cold-Start Note (Render Free Tier):** The hosted API runs on Render's free plan and sleeps after inactivity, so the first request may take **~45–60 seconds** to wake. The frontend handles this automatically (`fetchStateWithWakeRetry` in `apps/web/src/api.ts`), displaying a live *"Waking Clearcap Treasury Engine on Stellar Testnet..."* progress screen and retrying until the node responds.
 
-### Verified Testnet Transactions
+### Verified Stellar Testnet Receipts
 
 | Transaction | Network | Hash & Explorer Proof |
 | --- | --- | --- |
 | **Verified Testnet Settlement #1** | Stellar Testnet | [`70b74214...8eff8a` ↗](https://stellar.expert/explorer/testnet/tx/70b7421454c61b42c5818d1ba6114dda4f3919c61e4ff798319093f2d48eff8a) |
 | **Verified Testnet Settlement #2** | Stellar Testnet | [`11bda026...666e7a` ↗](https://stellar.expert/explorer/testnet/tx/11bda026f24924d3c4e89b976383a28ce40250150a231041ca280f52b6666e7a) |
+| **Live Telegram Governance TX** (`@ClearCapGuardBot`) | Stellar Testnet | [`d75c0212...cb9d6a` ↗](https://stellar.expert/explorer/testnet/tx/d75c021279faeaec53da8500c7bc0fca6253366b00a48f3860a67bc0fccb9d6a) |
 
 ### 2-Minute Judge Walkthrough
 
-1. **Launch an isolated company workspace:** Open [clearcap-344s.vercel.app](https://clearcap-344s.vercel.app), enter a company name (or optionally click **Connect Varial / Freighter Wallet**), and click **Launch Company Treasury (25 XLM Testnet)**. Clearcap provisions an isolated Testnet owner account, funds it via Friendbot, deposits `25.00 XLM` into `spend_vault`, and issues starter card **"Operations AI Agent"** (`1.00 XLM` per-tx cap, `3.00 XLM` 24h cap, approved for `CloudCompute API` and `MarketData Pro`).
-2. **Run a valid `x402` charge & inspect the on-chain trace:** Open **Live Charge & Fraud Test** and click **Run Valid Charge (`0.50 XLM`)**. Clearcap hits the live HTTP `402` vendor paywall, settles `0.50 XLM` through `spend_vault`, unlocks the GPU inference payload via `PAYMENT-SIGNATURE`, and renders a 3-step **View On-Chain Verification** drawer linking directly to the Stellar Expert transaction and on-chain receipt ID.
-3. **Trigger on-chain fraud blocks:** Click **Attempt 2.50 XLM Charge** (`ExceedsPerTxLimit` `#10`), **Attempt Unapproved Vendor** against `Unverified Data Broker` (`MerchantNotAllowed` `#9`), and **Freeze Card & Attempt Charge** (`CardFrozen` `#7`). Each attempt is rejected by Soroban simulation/execution before any funds move (`0.00 XLM` debited) and logged as a **Blocked Fraud Alert**. Click **Unfreeze** when done.
+1. **Launch an isolated company workspace:** Open [clearcap-344s.vercel.app](https://clearcap-344s.vercel.app) *(first load may take ~45–60s if Render's free tier is asleep; the wake screen retries automatically)*, enter a company name (or optionally click **Connect Varial / Freighter Wallet**), and click **Launch Company Treasury (25 XLM Testnet)**. ClearCap provisions an isolated Testnet owner account, funds it via Friendbot, deposits `25.00 XLM` into `spend_vault`, and issues starter card **"Operations AI Agent"** (`1.00 XLM` per-tx cap, `3.00 XLM` rolling 24h cap, approved for `CloudCompute API` and `MarketData Pro`).
+2. **Run a valid `x402` charge & inspect the on-chain trace:** Open **Live Charge & Fraud Test** and click **Run Valid Charge (`0.50 XLM`)**. ClearCap hits the live HTTP `402` vendor paywall, settles `0.50 XLM` through `spend_vault`, unlocks the GPU inference payload via `PAYMENT-SIGNATURE`, and renders a 3-step **View On-Chain Verification** drawer linking directly to the Stellar Expert transaction and on-chain receipt ID.
+3. **Trigger on-chain fraud blocks & Human-in-the-Loop Governance:** Still in **Live Charge & Fraud Test**, click **Attempt 2.50 XLM Charge** (`ExceedsPerTxLimit` `#10`) or **Attempt Unapproved Vendor** against `Unverified Data Broker` (`MerchantNotAllowed` `#9`). Soroban rejects the charge pre-settlement (`0.00 XLM` moved) and creates a live 5-minute Spend Escalation. Click **Open Approvals Drawer** (or pair `@ClearCapGuardBot` in 5 seconds via **Guard & Approvals → Open in Telegram**) to tap **Approve 1-Time Override**, **Deny**, or **Freeze Vault On-Chain** — then watch the dashboard update live in real time with the Stellar Expert TX proof. Click **Unfreeze** when done.
 4. **Test External Agent Proxy, Task Escrow & CSV export:**
    - In **Cards & Treasury**, click **Connect AI Agent** on any card to inspect its scoped `cc_live_*` key, copy-paste `cURL` / `Node.js fetch` snippets, and click **Run Live Proxy Test** (routes an authenticated call through `POST /api/agent/fetch`).
    - In **Hired Agent Escrow**, click **Lock Funds in Escrow** for `Research Agent #4`, click **Deliver Work**, and test **Approve & Pay** (emits `EscrowPayout` receipt) or **Dispute & Clawback** (returns locked XLM straight back to `TreasuryBalance`).
    - In **Receipts & Audit Log**, expand any row's **Proof** trace and click **Download CSV** to export `clearcap-audit-ledger.csv`.
+
+---
+
+## Human-in-the-Loop Governance (`@ClearCapGuardBot` + On-Chain Kill-Switch)
+
+Hard smart-contract limits stop runaway agents cold, and ClearCap pairs them with an interactive human-in-the-loop governance loop so engineering and finance teams can handle real exceptions in seconds — right from Telegram or the web dashboard:
+
+1. **Policy Block & Live Spend Escalation (5-Minute TTL):** Whenever an AI agent's **Live Charge** (`POST /api/cards/:id/charge`) or external **x402 Proxy** (`POST /api/agent/fetch`) request violates a `spend_vault` rule (exceeds per-tx cap, breaches the rolling 24h daily cap, or calls an unlisted vendor — excluding already-frozen cards), Soroban blocks the spend pre-settlement (`0.00 XLM` moved) and ClearCap opens a `pending` Spend Escalation with a 5-minute TTL.
+2. **Real-Time Telegram Alert + Dashboard Mirror:** ClearCap dispatches an instant alert with inline buttons to [`@ClearCapGuardBot`](https://t.me/ClearCapGuardBot) (when linked) and mirrors the exact same alert live inside the top-bar **Guard & Approvals** slide-over drawer — so judges can test the full workflow end-to-end with or without a Telegram account.
+3. **One-Tap On-Chain Governance Actions (Stellar Testnet):**
+   - **Approve 1-Time Override:** Executes a single authorized Testnet settlement (debits `spend_vault` treasury and settles to the vendor without weakening the card's on-chain policy limits), records the receipt, and posts the clickable Stellar Expert link to Telegram and the live ledger.
+   - **Deny:** Cleanly rejects the agent's request (`0.00 XLM` moved).
+   - **Freeze Vault On-Chain:** Calls `spend_vault::set_card_frozen` directly on Stellar Testnet, locking that agent card's spending immediately (blocking all future spends and escrow creation on that card).
+4. **5-Second Deep-Link Pairing (Zero BotFather Setup):** Click **Guard & Approvals → Open in Telegram** to open `t.me/ClearCapGuardBot?start=<workspaceId>` and tap **Start**. Actions tapped in Telegram replace the inline buttons with a clickable Stellar Expert proof and sync live into the open web dashboard (`Resolved via Telegram`).
+   - **Verified Live Telegram Governance TX:** [`d75c0212...cb9d6a` on Stellar Expert ↗](https://stellar.expert/explorer/testnet/tx/d75c021279faeaec53da8500c7bc0fca6253366b00a48f3860a67bc0fccb9d6a)
 
 ---
 
@@ -178,6 +194,9 @@ Tenant-scoped routes read `X-Clearcap-Workspace` (defaulting to `"default"`). `/
 | `POST /api/escrows/:id/deliver` | Worker submits deliverable on-chain (`submit_deliverable`) |
 | `POST /api/escrows/:id/approve` | Approve milestone and release payout + audit receipt (`approve_escrow`) |
 | `POST /api/escrows/:id/dispute` | Dispute deliverable and claw funds back to treasury (`dispute_and_refund`) |
+| `GET /api/escalations` | List workspace Spend Escalations + Telegram Guard pairing status & deep link |
+| `POST /api/escalations/:id/resolve` | Resolve escalation (`approve` 1-time Testnet override, `deny`, or `freeze` card on-chain) |
+| `POST /api/telegram/webhook` | Native Telegram Bot webhook (`/start <workspaceId>` pairing + inline governance callbacks) |
 | `GET /api/ledger/export.csv` | Download `clearcap-audit-ledger.csv` with policy rules and Stellar Expert URLs |
 
 ### External AI Agent Proxy Example (`POST /api/agent/fetch`)
@@ -211,22 +230,24 @@ clearcap/
 │       ├── lib.rs                 # SpendVault contract, 15 entrypoints, 14 VaultError codes
 │       └── test.rs                # 7 Soroban Rust unit tests
 ├── apps/server/
-│   ├── .env.example               # Backend Testnet defaults (zero secrets)
+│   ├── .env.example               # Backend Testnet defaults + optional Telegram Guard env template
 │   └── src/
-│       ├── index.ts               # Express API, x402 paywall vendors, /api/agent/fetch proxy, CSV export
-│       ├── stellar.ts             # Soroban RPC client, tx lock queue, Friendbot funding, error parser
-│       └── store.ts               # Per-workspace atomic JSON persistence & card API key lookup
+│       ├── index.ts               # Express API, x402 paywall, /api/agent/fetch proxy, escalations & webhook
+│       ├── stellar.ts             # Soroban RPC client, override settlement, tx lock queue, Friendbot funding
+│       ├── store.ts               # Per-workspace atomic JSON persistence, escalations & API key lookup
+│       └── telegram.ts            # Native fetch/crypto Telegram Bot client (@ClearCapGuardBot)
 ├── apps/web/
 │   ├── .env.example               # Frontend API & contract env template
 │   ├── vercel.json                # Vercel SPA rewrites & workspace install command
 │   ├── vite.config.ts             # Local dev proxy (/api & /health -> :4000)
 │   └── src/
-│       ├── App.tsx                # Cold-start wake armor, multi-tenant workspace shell & routing
+│       ├── App.tsx                # Cold-start wake armor, multi-tenant workspace shell & live escalation polling
 │       ├── api.ts                 # Typed API client, workspace header scoping, wake-retry logic
 │       ├── wallet.ts              # Varial / Freighter integration (@stellar/varial-sdk)
 │       └── components/
 │           ├── WelcomeScreen.tsx      # 1-click company treasury launch & wallet onboarding
-│           ├── WalletBar.tsx          # Active workspace balance & Varial / Freighter switcher
+│           ├── WalletBar.tsx          # Active workspace balance, Guard & Approvals trigger & wallet switcher
+│           ├── ApprovalsDrawer.tsx    # Slide-over Telegram pairing card & live Spend Escalation queue
 │           ├── CardsTreasuryTab.tsx   # KPIs, treasury liquidity, card issuance, policy edit, agent proxy modal
 │           ├── LiveChargeTab.tsx      # 4 one-click x402 / fraud scenarios + custom vendor charge
 │           ├── EscrowTab.tsx          # Sub-agent escrow lock, deliverable submission, approve & clawback
@@ -247,7 +268,7 @@ clearcap/
 - **Node.js 20+** and **npm 10+**
 - *(Optional, for contract tests or Wasm rebuilds)* Rust toolchain + `stellar` CLI
 
-### Environment Configuration (Zero Secrets Required)
+### Environment Variables (Zero Secrets Required)
 
 Copy the root template (or configure workspace `.env` files):
 
@@ -273,8 +294,14 @@ No private keys are required in `.env`. On first launch, `apps/server` generates
 | `FRIENDBOT_URL` | `apps/server` *(optional)* | `https://friendbot.stellar.org` | Testnet account faucet |
 | `CONTRACT_ID` | `apps/server` | `CA3BAGXH7YPQPHDT4LO2WFV3TA4A55RCH4YQQ3TG45EWZVNCH2E2745A` | Deployed `spend_vault` contract ID |
 | `XLM_SAC` | `apps/server` | `CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC` | SEP-41 token address used by treasury |
+| `TELEGRAM_BOT_TOKEN` | `apps/server` *(optional)* | *(unset)* | Telegram Bot API token for `@ClearCapGuardBot` live alerts & webhook registration |
+| `TELEGRAM_BOT_USERNAME` | `apps/server` *(optional)* | *(unset)* | Bot username (without `@`, e.g., `ClearCapGuardBot`) used for deep-link pairing |
+| `TELEGRAM_WEBHOOK_SECRET` | `apps/server` *(optional)* | *(unset)* | Shared secret verified against `X-Telegram-Bot-Api-Secret-Token` via `crypto.timingSafeEqual` |
+| `PUBLIC_API_URL` | `apps/server` *(optional)* | *(unset)* | Public HTTPS API origin used to auto-register `POST /api/telegram/webhook` on startup |
 | `VITE_API_URL` | `apps/web` | `""` *(uses Vite proxy locally)* | Deployed API origin (e.g., `https://clearcap-api.onrender.com`) |
 | `VITE_CONTRACT_ID` | `apps/web` *(optional)* | `CA3BAGXH7YPQPHDT4LO2WFV3TA4A55RCH4YQQ3TG45EWZVNCH2E2745A` | Contract reference in `apps/web/.env.example` |
+
+> **Graceful Local Degradation (Telegram Optional):** All four Telegram server variables (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_BOT_USERNAME`, `TELEGRAM_WEBHOOK_SECRET`, `PUBLIC_API_URL`) are completely optional. When omitted in local development or judge clones, Telegram API calls are skipped silently with zero crashes, and every Spend Escalation, 1-time Testnet override, deny, and on-chain freeze action works natively inside the dashboard's **Guard & Approvals** drawer.
 
 ### Run Locally & Verify
 
@@ -313,6 +340,7 @@ Local URLs:
 - Multi-treasury `spend_vault` Soroban contract (`soroban-sdk 29.0.1`) with SEP-41 token support, scoped Spend Cards, live on-chain policy updates, kill-switch freezing, on-chain receipts, task escrow, and dispute clawback (7/7 Rust unit tests passing).
 - Live HTTP `402` (`x402Version: 2`) vendor paywall verification backed by Soroban RPC settlement checks.
 - Scoped `cc_live_*` External AI Agent proxy gateway (`POST /api/agent/fetch`) with live in-app testing and `cURL` / `Node.js` snippets.
+- Human-in-the-Loop Spend Escalations (5-minute TTL) mirrored in the dashboard **Guard & Approvals** drawer and [`@ClearCapGuardBot`](https://t.me/ClearCapGuardBot) on Telegram, supporting 1-tap Testnet overrides, denials, and on-chain kill-switch freezes with real-time dashboard sync.
 - Multi-tenant isolated workspaces (`ws_*` and Varial / Freighter `wallet_*`), cold-start wake recovery, expandable on-chain verification traces, and accounting CSV export.
 
 ### Next Milestones

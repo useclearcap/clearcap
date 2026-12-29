@@ -594,7 +594,7 @@ body,
 
 .card-stats-row {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
   padding: 10px 12px;
   background: var(--bg-canvas);
@@ -1884,4 +1884,194 @@ body,
   font-size: 12.5px;
   line-height: 1.45;
   color: var(--ink-primary);
+}
+
+/* Intent-Aware Bar & Presets (Upgrade 4) */
+.intent-bar {
+  padding: 14px 18px;
+  margin-bottom: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.intent-bar-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.intent-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.intent-chip {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border-light);
+  background: var(--bg-canvas);
+  color: var(--ink-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.intent-chip:hover:not(:disabled) {
+  background: var(--bg-subtle);
+  border-color: var(--border-strong);
+  color: var(--ink-primary);
+}
+
+.intent-chip.active {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* Velocity Circuit Breaker Simulator (Upgrade 1) */
+.velocity-sim-card {
+  padding: 18px 20px;
+  margin-bottom: 18px;
+  border-color: var(--accent-border);
+  background: linear-gradient(180deg, #fffaf7 0%, #ffffff 100%);
+}
+
+.velocity-sim-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+
+.loop-progress-strip {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-light);
+}
+
+.loop-step {
+  padding: 9px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-light);
+  background: var(--bg-canvas);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.loop-step.status-running {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+}
+
+.loop-step.status-settled {
+  border-color: var(--forest-border);
+  background: var(--forest-soft);
+}
+
+.loop-step.status-tripped,
+.loop-step.status-blocked {
+  border-color: var(--crimson-border);
+  background: var(--crimson-soft);
+}
+
+.loop-step-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--ink-secondary);
+}
+
+.loop-step-label {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.loop-step.status-tripped .loop-step-label {
+  color: var(--crimson);
+}
+
+/* Risk Badge & Quoted Agent Intent in Drawer */
+.escalation-risk-row {
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.escalation-intent-quote {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-light);
+  border-left: 3px solid var(--accent);
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 12.5px;
+  font-style: italic;
+  color: var(--ink-primary);
+}
+
+/* Connect Agent 3-Tab Snippets (Upgrade 3) */
+.snippet-sublabel {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink-secondary);
+}
+
+.curl-mode-toggle {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 8px;
+}
+
+.curl-mode-btn {
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid var(--border-light);
+  background: var(--bg-canvas);
+  color: var(--ink-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.curl-mode-btn.active {
+  background: var(--forest-soft);
+  border-color: var(--forest-border);
+  color: var(--forest);
+}
+
+.curl-mode-btn.active.alert {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+@media (max-width: 720px) {
+  .loop-progress-strip {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
