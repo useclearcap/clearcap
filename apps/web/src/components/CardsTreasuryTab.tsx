@@ -633,20 +633,20 @@ print(res.json())`;
                     </div>
                   </div>
 
-                    <div className="card-stats-row">
-                    <div>
+                  <div className="card-stats-row">
+                    <div className="card-stat-col">
                       <div className="card-stat-label">Per-Tx Cap</div>
                       <div className="card-stat-val tabular">
                         {formatXlm(card.perTxLimitXlm)}
                       </div>
                     </div>
-                    <div>
-                      <div className="card-stat-label">Velocity Guard</div>
+                    <div className="card-stat-col">
+                      <div className="card-stat-label">Velocity Cap</div>
                       <div className="card-stat-val tabular">
                         {card.velocityLimitPerMin ?? 3} tx / 60s
                       </div>
                     </div>
-                    <div>
+                    <div className="card-stat-col">
                       <div className="card-stat-label">Expires</div>
                       <div className="card-stat-val">
                         {formatExpiryDate(card.expiresAt)}
@@ -682,7 +682,7 @@ print(res.json())`;
                         href={stellarExpertTxUrl(card.issuedTxHash)}
                         target="_blank"
                         rel="noreferrer"
-                        className="expert-link"
+                        className="expert-link spend-card-tx-link"
                       >
                         <span>Issued Tx</span>
                         <ExternalLink size={12} />
@@ -691,7 +691,7 @@ print(res.json())`;
                       <span />
                     )}
 
-                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", justifyContent: "flex-end" }}>
+                    <div className="spend-card-actions">
                       <button
                         type="button"
                         className="btn btn-secondary btn-sm"
@@ -735,6 +735,25 @@ print(res.json())`;
               </div>
             );
           })}
+
+          {state.cards.length === 1 && (
+            <button
+              type="button"
+              className="card-empty-slot"
+              onClick={() => setShowIssueModal(true)}
+            >
+              <span className="card-empty-slot-icon" aria-hidden="true">
+                <Plus size={18} />
+              </span>
+              <span className="card-empty-slot-title">
+                + Issue New Agent Spend Card
+              </span>
+              <span className="card-empty-slot-sub">
+                Provision a dedicated Stellar keypair with custom per-tx, 24h,
+                vendor &amp; velocity caps.
+              </span>
+            </button>
+          )}
         </div>
       )}
 

@@ -983,55 +983,57 @@ export function App() {
       </aside>
 
       <main className="main-area">
-        <WalletBar
-          companyName={state.companyName}
-          treasuryBalanceXlm={state.kpis.treasuryBalanceXlm}
-          ownerAddress={state.ownerAddress}
-          connectedWalletAddress={connectedWalletAddress}
-          connectingWallet={connectingWallet}
-          switchingWorkspace={switchingWorkspace}
-          pendingEscalationsCount={pendingEscalationsCount}
-          telegramConnected={telegramConnected}
-          onOpenApprovals={() => {
-            setShowApprovalsDrawer(true);
-            void syncEscalations();
-          }}
-          onConnectWallet={handleConnectWalletFromBar}
-          onDisconnectWallet={handleDisconnectWallet}
-        />
+        <div className="main-inner">
+          <WalletBar
+            companyName={state.companyName}
+            treasuryBalanceXlm={state.kpis.treasuryBalanceXlm}
+            ownerAddress={state.ownerAddress}
+            connectedWalletAddress={connectedWalletAddress}
+            connectingWallet={connectingWallet}
+            switchingWorkspace={switchingWorkspace}
+            pendingEscalationsCount={pendingEscalationsCount}
+            telegramConnected={telegramConnected}
+            onOpenApprovals={() => {
+              setShowApprovalsDrawer(true);
+              void syncEscalations();
+            }}
+            onConnectWallet={handleConnectWalletFromBar}
+            onDisconnectWallet={handleDisconnectWallet}
+          />
 
-        {activeTab === "cards" && (
-          <CardsTreasuryTab
-            state={state}
-            onStateChange={setState}
-            onNotify={notify}
-            onOpenApprovals={() => {
-              setShowApprovalsDrawer(true);
-              void syncEscalations();
-            }}
-            onEscalationCreated={() => void syncEscalations()}
-          />
-        )}
-        {activeTab === "charge" && (
-          <LiveChargeTab
-            state={state}
-            onStateChange={setState}
-            onNotify={notify}
-            onOpenApprovals={() => {
-              setShowApprovalsDrawer(true);
-              void syncEscalations();
-            }}
-            onEscalationCreated={() => void syncEscalations()}
-          />
-        )}
-        {activeTab === "escrow" && (
-          <EscrowTab
-            state={state}
-            onStateChange={setState}
-            onNotify={notify}
-          />
-        )}
-        {activeTab === "ledger" && <ReceiptsLedgerTab state={state} />}
+          {activeTab === "cards" && (
+            <CardsTreasuryTab
+              state={state}
+              onStateChange={setState}
+              onNotify={notify}
+              onOpenApprovals={() => {
+                setShowApprovalsDrawer(true);
+                void syncEscalations();
+              }}
+              onEscalationCreated={() => void syncEscalations()}
+            />
+          )}
+          {activeTab === "charge" && (
+            <LiveChargeTab
+              state={state}
+              onStateChange={setState}
+              onNotify={notify}
+              onOpenApprovals={() => {
+                setShowApprovalsDrawer(true);
+                void syncEscalations();
+              }}
+              onEscalationCreated={() => void syncEscalations()}
+            />
+          )}
+          {activeTab === "escrow" && (
+            <EscrowTab
+              state={state}
+              onStateChange={setState}
+              onNotify={notify}
+            />
+          )}
+          {activeTab === "ledger" && <ReceiptsLedgerTab state={state} />}
+        </div>
       </main>
 
       <ApprovalsDrawer

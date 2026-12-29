@@ -329,8 +329,21 @@ body,
 .main-area {
   flex: 1;
   min-width: 0;
-  padding: 28px 36px 48px;
-  max-width: 1280px;
+  width: 100%;
+  padding: 24px 0 48px;
+}
+
+.main-inner {
+  width: 100%;
+  max-width: 1152px;
+  margin: 0 auto;
+  padding: 0 32px;
+}
+
+@media (max-width: 1024px) {
+  .main-inner {
+    padding: 0 24px;
+  }
 }
 
 /* Page Headers */
@@ -510,8 +523,14 @@ body,
 
 .cards-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(335px, 1fr));
-  gap: 18px;
+  grid-template-columns: 1fr;
+  gap: 20px;
+}
+
+@media (min-width: 1280px) {
+  .cards-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .spend-card {
@@ -595,11 +614,18 @@ body,
 .card-stats-row {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
-  padding: 10px 12px;
+  gap: 12px;
+  padding: 11px 13px;
   background: var(--bg-canvas);
   border: 1px solid var(--border-light);
   border-radius: var(--radius-sm);
+}
+
+.card-stat-col {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-width: 0;
 }
 
 .card-stat-label {
@@ -608,12 +634,14 @@ body,
   letter-spacing: 0.04em;
   color: var(--ink-muted);
   font-weight: 600;
+  white-space: nowrap;
 }
 
 .card-stat-val {
   font-size: 13.5px;
   font-weight: 600;
-  margin-top: 2px;
+  margin-top: 3px;
+  white-space: nowrap;
 }
 
 .vendor-chips {
@@ -636,10 +664,86 @@ body,
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
+  flex-wrap: wrap;
   margin-top: auto;
   padding-top: 12px;
   border-top: 1px solid var(--border-light);
+}
+
+.spend-card-tx-link {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.spend-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.spend-card-actions .btn-sm {
+  padding: 6px 10px;
+  font-size: 12px;
+  gap: 5px;
+}
+
+.card-empty-slot {
+  width: 100%;
+  min-height: 268px;
+  padding: 28px 24px;
+  border-radius: var(--radius-md);
+  border: 1.5px dashed var(--border-strong);
+  background: var(--bg-canvas);
+  color: var(--ink-secondary);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 8px;
+  cursor: pointer;
+  transition: background-color 0.16s ease, border-color 0.16s ease, color 0.16s ease,
+    box-shadow 0.16s ease;
+}
+
+.card-empty-slot:hover {
+  background: var(--bg-surface);
+  border-color: var(--accent-border);
+  box-shadow: var(--shadow-card);
+}
+
+.card-empty-slot-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-light);
+  color: var(--accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 0.16s ease, border-color 0.16s ease;
+}
+
+.card-empty-slot:hover .card-empty-slot-icon {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+}
+
+.card-empty-slot-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--ink-primary);
+}
+
+.card-empty-slot-sub {
+  max-width: 300px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--ink-secondary);
 }
 
 /* Scenario Grid (Tab 2) */
@@ -1144,7 +1248,10 @@ body,
     border-bottom: 1px solid var(--border-light);
   }
   .main-area {
-    padding: 20px 16px 40px;
+    padding: 18px 0 40px;
+  }
+  .main-inner {
+    padding: 0 16px;
   }
   .scenario-grid,
   .welcome-pillars {
